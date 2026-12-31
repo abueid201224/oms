@@ -6,7 +6,8 @@ export type AdminTabId =
   | 'inventory'
   | 'reports'
   | 'integrations'
-  | 'sandbox';
+  | 'sandbox'
+  | 'audit';
 
 export type WorkspaceMode = 'admin' | 'storefront';
 

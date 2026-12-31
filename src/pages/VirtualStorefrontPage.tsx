@@ -18,7 +18,7 @@ interface VirtualStorefrontPageProps {
     city: string;
     paymentMethod: PaymentMethod;
     cart: CartItem[];
-  }) => { ok: boolean; message: string; orderId?: string };
+  }) => Promise<{ ok: boolean; message: string; orderId?: string }>;
 }
 
 export function VirtualStorefrontPage({ skus, onPlaceOrder }: VirtualStorefrontPageProps) {
@@ -97,10 +97,10 @@ export function VirtualStorefrontPage({ skus, onPlaceOrder }: VirtualStorefrontP
 
   const cartTotalSar = cartDetails.reduce((sum, item) => sum + item.qty * item.skuObj.priceSar, 0);
 
-  const handleCheckout = (e: React.FormEvent) => {
+  const handleCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
     if (cart.length === 0) return;
-    const res = onPlaceOrder({
+    const res = await onPlaceOrder({
       customerName,
       phone,
       city,

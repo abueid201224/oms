@@ -12,7 +12,7 @@ import { StoreOrder, WarehouseCode } from '../types/catalog';
 
 interface InventoryFulfillmentPageProps {
   orders: StoreOrder[];
-  onScanOrderBarcode: (orderId: string, barcode: string) => { ok: boolean; message: string };
+  onScanOrderBarcode: (orderId: string, barcode: string) => Promise<{ ok: boolean; message: string }>;
   onCompleteOrderPacking: (orderId: string) => void;
   onAssignSmartWarehouse: (orderId: string, warehouse: WarehouseCode) => void;
 }
@@ -31,10 +31,10 @@ export function InventoryFulfillmentPage({
 
   const activeOrder = orders.find((o) => o.id === selectedOrderId) ?? activeQueue[0] ?? orders[0];
 
-  const handleScanSubmit = (e: React.FormEvent) => {
+  const handleScanSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeOrder || !barcodeInput.trim()) return;
-    const res = onScanOrderBarcode(activeOrder.id, barcodeInput.trim());
+    const res = await onScanOrderBarcode(activeOrder.id, barcodeInput.trim());
     setScanResult(res);
     if (res.ok) setBarcodeInput('');
   };
