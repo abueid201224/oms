@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { reserveStock } from './services/inventory/reserveStock';
+import { applyPickScan } from './services/fulfillment/scan';
 import {
   BarChart3,
   Boxes,
@@ -163,59 +165,30 @@ export default function App() {
     paymentMethod: PaymentMethod;
     cart: CartItem[];
   }): { ok: boolean; message: string; orderId?: string } => {
-    // 1. Atomic stock availability check across all requested SKUs
-    for (const cartItem of payload.cart) {
-      const skuObj = skus.find((s) => s.sku === cartItem.sku);
-      if (!skuObj) return { ok: false, message: `الصنف ${cartItem.sku} غير موجود.` };
-      const available = skuObj.stock.RUH + skuObj.stock.JED + skuObj.stock.DMM;
-      if (available < cartItem.qty) {
-        return {
-          ok: false,
-          message: `تم منع البيع الزائد (Overselling): الكمية المطلوبة من ${cartItem.sku} (${cartItem.qty}) تتجاوز المتاح (${available}).`,
-        };
-      }
-    }
+    // 1. Atomic reservation: aggregated per SKU, rejects overselling, never mutates current state
+    const reserved = reserveStock(skus, payload.cart, preferredWarehouse(payload.city));
+    if (!reserved.ok) return { ok: false, message: reserved.message };
 
-    const whOrder: WarehouseCode[] = (() => {
-      const primary = preferredWarehouse(payload.city);
-      const all: WarehouseCode[] = ['RUH', 'JED', 'DMM'];
-      return [primary, ...all.filter((w) => w !== primary)];
-    })();
-
-    // 2. Deduct stock from nearest warehouse first
-    const updatedSkus = skus.map((s) => ({ ...s, stock: { ...s.stock } }));
-    const lineItems: StoreOrder['items'] = [];
-
-    for (const cartItem of payload.cart) {
-      const targetSku = updatedSkus.find((s) => s.sku === cartItem.sku);
-      if (!targetSku) continue;
-      let remainingToDeduct = cartItem.qty;
-      let assignedWh: WarehouseCode = whOrder[0];
-
-      for (const wh of whOrder) {
-        if (remainingToDeduct <= 0) break;
-        if (targetSku.stock[wh] > 0) {
-          const take = Math.min(targetSku.stock[wh], remainingToDeduct);
-          targetSku.stock[wh] -= take;
-          remainingToDeduct -= take;
-          assignedWh = wh;
-        }
-      }
-
-      lineItems.push({
-        sku: targetSku.sku,
-        barcode: targetSku.barcode,
-        modelName: targetSku.modelName,
-        colorName: targetSku.colorName,
-        size: targetSku.size,
-        qty: cartItem.qty,
+    const lineItems: StoreOrder['items'] = reserved.lines.map((line) => {
+      const src = skus.find((s) => s.sku === line.sku)!;
+      return {
+        sku: src.sku,
+        barcode: src.barcode,
+        modelName: src.modelName,
+        colorName: src.colorName,
+        size: src.size,
+        qty: line.qty,
         pickedQty: 0,
-        unitPriceSar: targetSku.priceSar,
-        warehouse: assignedWh,
-      });
-    }
+        unitPriceSar: src.priceSar,
+        warehouse: line.warehouse,
+      };
+    });
 
-    const orderId = `MAG-${Math.floor(100500 + Math.random() * 899400)}`;
+    // Order numbers must not collide with existing orders
+    const existingIds = new Set(orders.map((o) => o.id));
+    let orderNumber = 100500 + Math.floor(Math.random() * 899400);
+    while (existingIds.has(`MAG-${orderNumber}`)) orderNumber += 1;
+    const orderId = `MAG-${orderNumber}`;
     const totalSar = lineItems.reduce((sum, l) => sum + l.qty * l.unitPriceSar, 0);
     const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
 
@@ -237,7 +210,7 @@ export default function App() {
 
     const newOutbox = buildOutboxEventsForOrder(newOrder, erpSystem, erpOffline);
 
-    setSkus(updatedSkus);
+    setSkus(reserved.skus);
     setOrders((prev) => [newOrder, ...prev]);
     setOutbox((prev) => [...newOutbox, ...prev]);
 
@@ -288,33 +261,11 @@ export default function App() {
   const handleScanOrderBarcode = (orderId: string, barcode: string): { ok: boolean; message: string } => {
     const targetOrder = orders.find((o) => o.id === orderId);
     if (!targetOrder) return { ok: false, message: 'الطلب غير موجود.' };
-    const line = targetOrder.items.find((it) => it.barcode === barcode);
-    if (!line) return { ok: false, message: `الباركود ${barcode} لا يطابق أي صنف في الطلب ${orderId}.` };
-    if (line.pickedQty >= line.qty) {
-      return {
-        ok: false,
-        message: `رفض المسح المكرر: الصنف (${line.sku}) مكتمل المسح مسبقاً (${line.pickedQty}/${line.qty}).`,
-      };
-    }
-
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              status: o.status === 'Pending' ? 'Processing' : o.status,
-              items: o.items.map((it) =>
-                it.barcode === barcode ? { ...it, pickedQty: it.pickedQty + 1 } : it
-              ),
-            }
-          : o
-      )
-    );
-
-    return {
-      ok: true,
-      message: `تم تأكيد مسح ${line.sku} (${line.pickedQty + 1}/${line.qty}).`,
-    };
+    const res = applyPickScan(targetOrder, barcode);
+    if (!res.ok) return { ok: false, message: res.message };
+    const picked = res.order;
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? picked : o)));
+    return { ok: true, message: res.message };
   };
 
   const handleCompleteOrderPacking = (orderId: string) => {
@@ -349,53 +300,50 @@ export default function App() {
 
   // QA Sandbox Test Runners
   const handleRunOversellingTest = (): { passed: boolean; details: string } => {
-    const testSku = skus.find((s) => s.sku === 'MDL01-BLK-EU48') ?? skus[0];
-    let simulatedStock = 1;
-    let successCount = 0;
-    let blockedCount = 0;
-
-    // Simulate two concurrent requests competing for 1 remaining unit
-    for (let req = 0; req < 2; req += 1) {
-      if (simulatedStock >= 1) {
-        simulatedStock -= 1;
-        successCount += 1;
-      } else {
-        blockedCount += 1;
-      }
-    }
-
-    const passed = successCount === 1 && blockedCount === 1 && simulatedStock === 0;
+    const base = skus[0];
+    if (!base) return { passed: false, details: 'لا توجد أصناف لتشغيل الاختبار.' };
+    // Controlled fixture: exactly one unit in RUH. Two requests arrive one after the other.
+    const fixture: SimpleSku[] = [{ ...base, stock: { RUH: 1, JED: 0, DMM: 0 } }];
+    const first = reserveStock(fixture, [{ sku: base.sku, qty: 1 }], 'RUH');
+    const second = first.ok ? reserveStock(first.skus, [{ sku: base.sku, qty: 1 }], 'RUH') : null;
+    const remaining = first.ok ? first.skus[0].stock.RUH : -1;
+    const passed = first.ok && second !== null && !second.ok && remaining === 0;
     return {
       passed,
-      details: `اختبار الصنف ${testSku.sku}: نجح الطلب الأول (المتبقي 0)، وتم حظر الطلب المتزامن الثاني لمنع البيع الزائد.`,
+      details: `الصنف ${base.sku}: نجح الطلب الأول (المتبقي ${remaining})، ${second && !second.ok ? 'وحُظر الطلب الثاني' : 'ولم يُحظر الطلب الثاني'}.`,
     };
   };
 
   const handleRunErpRecoveryTest = (): { passed: boolean; details: string } => {
     const testOrder = orders[0];
+    if (!testOrder) return { passed: false, details: 'لا توجد طلبات لتشغيل الاختبار.' };
+    // Runs on a copy: the real outbox is not modified by the test.
     const failedBatch = buildOutboxEventsForOrder(testOrder, erpSystem, true);
-    const { updated, recoveredCount } = retryErpQueue([...failedBatch, ...outbox], false);
-    setErpOffline(false);
-    setOutbox(updated);
-    const passed = recoveredCount >= failedBatch.length;
+    const stillDown = retryErpQueue(failedBatch, true);
+    const recovered = retryErpQueue(stillDown.updated, false);
+    const passed =
+      stillDown.recoveredCount === 0 &&
+      recovered.recoveredCount === failedBatch.length &&
+      recovered.updated.length === failedBatch.length &&
+      recovered.updated.every((e) => e.status === 'Synced');
     return {
       passed,
-      details: `تمت محاكاة فشل ${failedBatch.length} حدث بالـ Outbox ثم استرداد ${recoveredCount} حدث بنجاح عند إعادة الاتصال.`,
+      details: `محاكاة فشل ${failedBatch.length} حدث، ولم يُسترد أي حدث أثناء الانقطاع (${stillDown.recoveredCount})، واسترداد ${recovered.recoveredCount} عند عودة الاتصال دون فقدان.`,
     };
   };
 
   const handleRunDuplicateBarcodeTest = (): { passed: boolean; details: string } => {
     const targetOrder = orders[0];
-    const firstItem = targetOrder.items[0];
-    let picked = 0;
-    const qty = 1;
-    const firstScanOk = picked < qty;
-    if (firstScanOk) picked += 1;
-    const secondScanBlocked = picked >= qty;
-
+    const line = targetOrder?.items[0];
+    if (!targetOrder || !line) return { passed: false, details: 'لا توجد طلبات لتشغيل الاختبار.' };
+    // Controlled fixture: a single-unit line with pickedQty 0
+    const fixture = { ...targetOrder, items: [{ ...line, qty: 1, pickedQty: 0 }] };
+    const first = applyPickScan(fixture, line.barcode);
+    const second = first.ok ? applyPickScan(first.order, line.barcode) : null;
+    const passed = first.ok && second !== null && !second.ok;
     return {
-      passed: firstScanOk && secondScanBlocked,
-      details: `الصنف ${firstItem.sku} (باركود ${firstItem.barcode}): قُبل المسح الأول (1/1) ورُفض المسح المكرر الثاني فوراً.`,
+      passed,
+      details: `الصنف ${line.sku} (باركود ${line.barcode}): ${first.ok ? 'قُبل المسح الأول (1/1)' : 'رُفض المسح الأول'}، ${second && !second.ok ? 'ورُفض المسح المكرر فوراً.' : 'ولم يُرفض المسح المكرر.'}`,
     };
   };
 
