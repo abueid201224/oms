@@ -1,0 +1,25 @@
+{
+  "status": "provisional",
+  "note": "Starting targets, not measured production SLAs. Re-derive after the first run on the target infrastructure.",
+  "correctness": {
+    "oversell": 0,
+    "negativeStock": 0,
+    "stockConservationMismatch": 0,
+    "lostOutboxEvents": 0,
+    "duplicateOrderIds": 0,
+    "auditChainBroken": 0,
+    "serverErrors": 0
+  },
+  "performance": {
+    "sustainedOrdersPerSec": 25,
+    "minAchievedRatio": 0.95,
+    "checkoutP95Ms": 300,
+    "scanP95Ms": 150,
+    "maxServerErrorRatePct": 0.1
+  },
+  "basis": {
+    "rate": "25 orders/s equals 1,500 orders/min, the phase-1 figure in the advisory documents.",
+    "latency": "300 ms checkout p95 is provisional for a single small Node process. The documents' 180 ms p95 is unmeasured and is not used as a gate until measured.",
+    "errors": "0.1% server errors is a provisional ceiling for this prototype, not a production commitment."
+  }
+}

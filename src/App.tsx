@@ -11,6 +11,8 @@ import {
   ShoppingBag,
   Store,
   Users,
+  LogOut,
+  ShieldCheck,
   Workflow,
   X,
 } from 'lucide-react';
@@ -21,6 +23,10 @@ import {
   generate12MonthSimulation,
   INITIAL_CUSTOMERS,
 } from './data/catalogSeeder';
+import { api, ROLE_LABELS, SessionUser } from './api/client';
+import { LoginPage } from './pages/LoginPage';
+import { AuditPage } from './pages/AuditPage';
+import { can, Permission } from '../server/rbac';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { CatalogPage } from './pages/CatalogPage';
 import { CustomersPage } from './pages/CustomersPage';
@@ -57,38 +63,32 @@ const ADMIN_NAV: { id: AdminTabId; label: string; subtitle: string; icon: typeof
   { id: 'reports', label: 'التقارير والتحليلات', subtitle: '12 شهراً · الجنس والعمر', icon: BarChart3 },
   { id: 'integrations', label: 'إدارة التكامل (ERP)', subtitle: 'Oracle / SAP / Odoo Outbox', icon: Workflow },
   { id: 'sandbox', label: 'بيئة الاختبار (QA Sandbox)', subtitle: 'المحاكاة واختبارات الضغط', icon: FlaskConical },
+  { id: 'audit', label: 'سجل التدقيق', subtitle: 'الأحداث والرفض وسلامة السلسلة', icon: ShieldCheck },
 ];
 
-export default function App() {
+/** Which permission opens each admin tab. The server enforces the same rules on every API call. */
+const TAB_PERMISSION: Record<AdminTabId, Permission> = {
+  dashboard: 'orders:view',
+  catalog: 'catalog:view',
+  sales: 'orders:view',
+  customers: 'orders:view',
+  inventory: 'pick:scan',
+  reports: 'reports:view',
+  integrations: 'orders:view',
+  sandbox: 'users:manage',
+  audit: 'audit:read',
+};
+
+function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void }) {
+  const allowedTabs = ADMIN_NAV.filter((n) => can(user.role, TAB_PERMISSION[n.id]));
   const [mode, setMode] = useState<WorkspaceMode>('admin');
-  const [activeTab, setActiveTab] = useState<AdminTabId>('dashboard');
+  const [activeTab, setActiveTab] = useState<AdminTabId>(allowedTabs[0]?.id ?? 'dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [skus, setSkus] = useState<SimpleSku[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { skus?: SimpleSku[] };
-        if (Array.isArray(parsed.skus) && parsed.skus.length === 1000) return parsed.skus;
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return generate1000Skus();
-  });
-
-  const [orders, setOrders] = useState<StoreOrder[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { orders?: StoreOrder[] };
-        if (Array.isArray(parsed.orders) && parsed.orders.length > 0) return parsed.orders;
-      }
-    } catch {
-      // ignore
-    }
-    return createInitialOrders(generate1000Skus());
-  });
+  // SKUs, orders and the ERP outbox are server state: loaded from /api/state, never cached locally.
+  const [skus, setSkus] = useState<SimpleSku[]>([]);
+  const [orders, setOrders] = useState<StoreOrder[]>([]);
+  const [stateError, setStateError] = useState<string | null>(null);
 
   const [customers, setCustomers] = useState<CustomerProfile[]>(() => {
     try {
@@ -106,18 +106,7 @@ export default function App() {
   const [erpSystem, setErpSystem] = useState<ErpSystem>('Oracle Fusion');
   const [erpOffline, setErpOffline] = useState(false);
 
-  const [outbox, setOutbox] = useState<ErpOutboxEvent[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { outbox?: ErpOutboxEvent[] };
-        if (Array.isArray(parsed.outbox) && parsed.outbox.length > 0) return parsed.outbox;
-      }
-    } catch {
-      // ignore
-    }
-    return createInitialErpOutbox(createInitialOrders(generate1000Skus()));
-  });
+  const [outbox, setOutbox] = useState<ErpOutboxEvent[]>([]);
 
   const [monthlySales, setMonthlySales] = useState<MonthlySalesPoint[]>(() =>
     generate12MonthSimulation(1)
@@ -125,14 +114,35 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ skus, orders, customers, outbox })
-      );
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ customers }));
     } catch {
       // ignore quota errors
     }
-  }, [skus, orders, customers, outbox]);
+  }, [customers]);
+
+  const refreshState = async () => {
+    try {
+      const r = await api.state();
+      if (r.status === 401) {
+        onLogout();
+        return;
+      }
+      if (r.status !== 200) {
+        setStateError('تعذر تحميل بيانات الخادم.');
+        return;
+      }
+      setSkus(r.data.skus);
+      setOrders(r.data.orders);
+      setOutbox(r.data.outbox);
+      setStateError(null);
+    } catch {
+      setStateError('تعذر الوصول إلى الخادم. البيانات المعروضة قد لا تكون محدّثة.');
+    }
+  };
+
+  useEffect(() => {
+    void refreshState();
+  }, []);
 
   const preferredWarehouse = (city: string): WarehouseCode => {
     if (city.includes('جدة') || city.includes('مكة')) return 'JED';
@@ -158,65 +168,27 @@ export default function App() {
     );
   };
 
-  const handlePlaceOrder = (payload: {
+  const handlePlaceOrder = async (payload: {
     customerName: string;
     phone: string;
     city: string;
     paymentMethod: PaymentMethod;
     cart: CartItem[];
-  }): { ok: boolean; message: string; orderId?: string } => {
-    // 1. Atomic reservation: aggregated per SKU, rejects overselling, never mutates current state
-    const reserved = reserveStock(skus, payload.cart, preferredWarehouse(payload.city));
-    if (!reserved.ok) return { ok: false, message: reserved.message };
+  }): Promise<{ ok: boolean; message: string; orderId?: string }> => {
+    // The server reserves stock atomically, writes the audit entry and queues the ERP events.
+    const r = await api.placeOrder(payload);
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) return { ok: false, message: 'لا تملك صلاحية إنشاء الطلبات.' };
+    if (r.status !== 201) return { ok: false, message: (r.data && r.data.message) || 'تعذر إتمام الطلب.' };
 
-    const lineItems: StoreOrder['items'] = reserved.lines.map((line) => {
-      const src = skus.find((s) => s.sku === line.sku)!;
-      return {
-        sku: src.sku,
-        barcode: src.barcode,
-        modelName: src.modelName,
-        colorName: src.colorName,
-        size: src.size,
-        qty: line.qty,
-        pickedQty: 0,
-        unitPriceSar: src.priceSar,
-        warehouse: line.warehouse,
-      };
-    });
-
-    // Order numbers must not collide with existing orders
-    const existingIds = new Set(orders.map((o) => o.id));
-    let orderNumber = 100500 + Math.floor(Math.random() * 899400);
-    while (existingIds.has(`MAG-${orderNumber}`)) orderNumber += 1;
-    const orderId = `MAG-${orderNumber}`;
-    const totalSar = lineItems.reduce((sum, l) => sum + l.qty * l.unitPriceSar, 0);
-    const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
-
-    const newOrder: StoreOrder = {
-      id: orderId,
-      customerId: `CUST-${Math.floor(200 + Math.random() * 700)}`,
-      customerName: payload.customerName,
-      phone: payload.phone,
-      city: payload.city,
-      status: 'Pending',
-      paymentMethod: payload.paymentMethod,
-      totalSar,
-      carrier: payload.city.includes('جدة') ? 'Aramex' : 'SMSA',
-      awbNumber: `AWB-${Math.floor(10000000 + Math.random() * 89999999)}`,
-      invoiceNumber: `INV-2026-${orderId.slice(-3)}`,
-      createdAt: nowStr,
-      items: lineItems,
-    };
-
-    const newOutbox = buildOutboxEventsForOrder(newOrder, erpSystem, erpOffline);
-
-    setSkus(reserved.skus);
-    setOrders((prev) => [newOrder, ...prev]);
-    setOutbox((prev) => [...newOutbox, ...prev]);
-
-    // Update or insert Customer Profile
+    const order: StoreOrder = r.data.order;
+    const nowStr = order.createdAt;
+    const totalSar = order.totalSar;
     setCustomers((prev) => {
-      const existing = prev.find((c) => c.phone === payload.phone || c.name === payload.customerName);
+      const existing = prev.find((c) => c.phone === order.phone || c.name === order.customerName);
       if (existing) {
         return prev.map((c) =>
           c.id === existing.id
@@ -232,10 +204,10 @@ export default function App() {
       }
       return [
         {
-          id: newOrder.customerId,
-          name: payload.customerName,
-          phone: payload.phone,
-          city: payload.city,
+          id: order.customerId,
+          name: order.customerName,
+          phone: order.phone,
+          city: order.city,
           segment: 'عملاء جدد',
           totalSpentSar: totalSar,
           ordersCount: 1,
@@ -245,27 +217,25 @@ export default function App() {
       ];
     });
 
-    return {
-      ok: true,
-      orderId,
-      message: `تم تأكيد الطلب ${orderId} وخصم المخزون وإرسال حدث الصرف إلى ${erpSystem} (${
-        erpOffline ? 'حالة Failed — محفوظ في Outbox' : 'Synced'
-      }).`,
-    };
+    await refreshState();
+    return { ok: true, orderId: order.id, message: 'تم تأكيد الطلب ' + order.id + ' وخصم المخزون على الخادم.' };
   };
 
   const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
     setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
   };
 
-  const handleScanOrderBarcode = (orderId: string, barcode: string): { ok: boolean; message: string } => {
-    const targetOrder = orders.find((o) => o.id === orderId);
-    if (!targetOrder) return { ok: false, message: 'الطلب غير موجود.' };
-    const res = applyPickScan(targetOrder, barcode);
-    if (!res.ok) return { ok: false, message: res.message };
-    const picked = res.order;
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? picked : o)));
-    return { ok: true, message: res.message };
+  const handleScanOrderBarcode = async (orderId: string, barcode: string): Promise<{ ok: boolean; message: string }> => {
+    const r = await api.scan(orderId, barcode);
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) return { ok: false, message: 'لا تملك صلاحية تسجيل المسح.' };
+    if (r.status !== 200) return { ok: false, message: (r.data && r.data.message) || 'تعذر تسجيل المسح.' };
+    const updated: StoreOrder = r.data.order;
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+    return { ok: true, message: r.data.message };
   };
 
   const handleCompleteOrderPacking = (orderId: string) => {
@@ -287,15 +257,12 @@ export default function App() {
     setOutbox(updated);
   };
 
+  // Resets only client-side demo state; server orders are reloaded, not regenerated.
   const handleResetSandbox = () => {
-    const freshSkus = generate1000Skus();
-    const freshOrders = createInitialOrders(freshSkus);
-    setSkus(freshSkus);
-    setOrders(freshOrders);
     setCustomers(INITIAL_CUSTOMERS);
-    setOutbox(createInitialErpOutbox(freshOrders));
     setErpOffline(false);
     setMonthlySales(generate12MonthSimulation(1));
+    void refreshState();
   };
 
   // QA Sandbox Test Runners
@@ -377,7 +344,7 @@ export default function App() {
             </div>
 
             <nav className="p-3 space-y-1">
-              {ADMIN_NAV.map((item) => {
+              {allowedTabs.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
                 return (
@@ -437,6 +404,21 @@ export default function App() {
             </div>
           </div>
 
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="hidden md:block text-left text-xs leading-tight">
+              <div className="font-semibold text-slate-900">{user.username}</div>
+              <div className="text-slate-500">{ROLE_LABELS[user.role]}</div>
+            </div>
+            <button
+              type="button"
+              onClick={onLogout}
+              className="p-2 text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+              aria-label="تسجيل الخروج"
+              title="تسجيل الخروج"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => setMode((prev) => (prev === 'admin' ? 'storefront' : 'admin'))}
@@ -457,6 +439,9 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-8 max-w-[1280px] w-full mx-auto">
+          {stateError && (
+            <p className="mb-4 text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{stateError}</p>
+          )}
           {mode === 'storefront' ? (
             <VirtualStorefrontPage skus={skus} onPlaceOrder={handlePlaceOrder} />
           ) : (
@@ -508,10 +493,37 @@ export default function App() {
                   onResetSandbox={handleResetSandbox}
                 />
               )}
+              {activeTab === 'audit' && <AuditPage />}
             </>
           )}
         </main>
       </div>
     </div>
   );
+}
+
+export default function App() {
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [checked, setChecked] = useState(false);
+
+  useEffect(() => {
+    api
+      .me()
+      .then((r) => {
+        if (r.status === 200) setUser(r.data.user);
+      })
+      .catch(() => undefined)
+      .finally(() => setChecked(true));
+  }, []);
+
+  const logout = async () => {
+    await api.logout().catch(() => undefined);
+    setUser(null);
+  };
+
+  if (!checked) {
+    return <div className="p-8 text-sm text-slate-500" dir="rtl">جارٍ التحقق من الجلسة…</div>;
+  }
+  if (!user) return <LoginPage onLoggedIn={setUser} />;
+  return <Workspace user={user} onLogout={logout} />;
 }

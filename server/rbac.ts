@@ -1,0 +1,43 @@
+export const PERMISSIONS = [
+  'catalog:view',
+  'orders:view',
+  'orders:create',
+  'pick:scan',
+  'shortage:approve',
+  'reports:view',
+  'audit:read',
+  'users:manage',
+] as const;
+export type Permission = (typeof PERMISSIONS)[number];
+
+export const ROLES = [
+  'admin',
+  'warehouse_manager',
+  'warehouse_supervisor',
+  'operator',
+  'sales',
+  'returns_specialist',
+  'accountant',
+] as const;
+export type Role = (typeof ROLES)[number];
+
+const OPERATOR: Permission[] = ['catalog:view', 'orders:view', 'pick:scan'];
+
+/** Least privilege by default. Each role lists only what its job needs. */
+export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
+  operator: OPERATOR,
+  warehouse_supervisor: [...OPERATOR, 'shortage:approve'],
+  warehouse_manager: [...OPERATOR, 'shortage:approve', 'orders:create', 'reports:view', 'audit:read'],
+  sales: ['catalog:view', 'orders:view', 'orders:create'],
+  returns_specialist: ['catalog:view', 'orders:view'],
+  accountant: ['orders:view', 'reports:view'],
+  admin: [...PERMISSIONS],
+};
+
+export function isRole(value: unknown): value is Role {
+  return typeof value === 'string' && (ROLES as readonly string[]).includes(value);
+}
+
+export function can(role: Role, permission: Permission): boolean {
+  return ROLE_PERMISSIONS[role].includes(permission);
+}
