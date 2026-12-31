@@ -16,6 +16,8 @@ import {
   createInitialOrders,
   generate1000Skus,
 } from '../src/data/catalogSeeder';
+import { checkGates, firstBlocking, GateContext, GatedAction } from './gates';
+import type { JobResult } from './jobs';
 
 export const SHORTAGE_REASONS = ['damaged', 'unavailable', 'description_mismatch', 'pricing_issue'] as const;
 export type ShortageReason = (typeof SHORTAGE_REASONS)[number];
@@ -204,6 +206,68 @@ export class OmsStore {
       { id: this.nextId('NTF'), to: 'customer', orderId, shortageId: shortage.id, status: 'queued', createdAt }
     );
     return { ok: true, value: shortage };
+  }
+
+  /** Runs the validation gates for one action. Returns the order when every blocking gate passes. */
+  private gated(orderId: string, action: GatedAction, ctx: GateContext): StoreResult<StoreOrder> {
+    const order = this.orderMap.get(orderId);
+    if (!order) return { ok: false, code: 'not_found', message: 'الطلب غير موجود.' };
+    const block = firstBlocking(checkGates(order, action, ctx));
+    if (block) return { ok: false, code: block.code, message: block.message };
+    return { ok: true, value: order };
+  }
+
+  hold(orderId: string, ctx: GateContext, unhold = false): StoreResult<StoreOrder> {
+    const g = this.gated(orderId, unhold ? 'unhold' : 'hold', ctx);
+    if (!g.ok) return g;
+    const updated: StoreOrder = { ...g.value, onHold: !unhold };
+    this.orderMap.set(orderId, updated);
+    return { ok: true, value: updated };
+  }
+
+  /** Cancels an order and returns its unpicked units to the warehouse they were reserved from. */
+  cancel(orderId: string, reason: string, actor: string, ctx: GateContext, now = new Date()): StoreResult<StoreOrder> {
+    if (!reason?.trim()) return { ok: false, code: 'reason_required', message: 'سبب الإلغاء مطلوب.' };
+    const g = this.gated(orderId, 'cancel', ctx);
+    if (!g.ok) return g;
+    const order = g.value;
+    let skus = this.skus;
+    for (const it of order.items) {
+      const back = it.qty - it.pickedQty;
+      if (back <= 0) continue;
+      skus = skus.map((s) =>
+        s.sku === it.sku ? { ...s, stock: { ...s.stock, [it.warehouse]: s.stock[it.warehouse] + back } } : s
+      );
+    }
+    this.skus = skus;
+    const updated: StoreOrder = {
+      ...order,
+      status: 'Cancelled',
+      cancelled: { reason: reason.trim(), by: actor, at: now.toISOString() },
+    };
+    this.orderMap.set(orderId, updated);
+    return { ok: true, value: updated };
+  }
+
+  /** One order of a shipping job. Already-shipped orders are skipped, so a re-run never ships twice. */
+  shipOne(orderId: string, carrier: string, ctx: GateContext): JobResult {
+    const order = this.orderMap.get(orderId);
+    if (!order) return { orderId, status: 'failed', code: 'not_found', message: 'الطلب غير موجود.' };
+    if (order.shippingStatus) return { orderId, status: 'skipped', code: 'already_shipped', message: 'الطلب مشحون مسبقاً.' };
+    const g = this.gated(orderId, 'ship', ctx);
+    if (!g.ok) return { orderId, status: 'failed', code: g.code, message: g.message };
+    const shippingStatus = carrier + ' - Ready For Delivery';
+    const status = g.value.status === 'Pending' ? 'Processing' : g.value.status;
+    this.orderMap.set(orderId, { ...g.value, status, shippingCarrier: carrier, shippingStatus });
+    return { orderId, status: 'ok', message: shippingStatus };
+  }
+
+  /** One order of a label job. Reprinting is allowed; the flag records that a label was produced. */
+  printLabelOne(orderId: string, ctx: GateContext): JobResult {
+    const g = this.gated(orderId, 'print_label', ctx);
+    if (!g.ok) return { orderId, status: 'failed', code: g.code, message: g.message };
+    this.orderMap.set(orderId, { ...g.value, labelPrinted: true });
+    return { orderId, status: 'ok', message: 'LBL-' + g.value.awbNumber };
   }
 
   snapshot() {

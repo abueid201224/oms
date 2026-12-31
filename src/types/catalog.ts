@@ -16,7 +16,7 @@ export type GenderType = 'رجالي' | 'نسائي' | 'للجنسين';
 export type AgeGroupType = 'أطفال' | 'شباب' | 'بالغون';
 export type ColorCode = 'BLK' | 'WHT' | 'NVY' | 'SND';
 
-export type OrderStatus = 'Pending' | 'Processing' | 'Shipped' | 'Completed' | 'Returned';
+export type OrderStatus = 'Pending' | 'Processing' | 'Shipped' | 'Completed' | 'Returned' | 'Cancelled';
 export type PaymentMethod = 'مدى' | 'Apple Pay' | 'Tabby' | 'Tamara' | 'COD';
 export type ErpSystem = 'Oracle Fusion' | 'SAP S/4HANA' | 'Odoo 17';
 export type ErpSyncStatus = 'Synced' | 'Pending' | 'Failed';
@@ -87,6 +87,12 @@ export interface StoreOrder {
   invoiceNumber: string;
   createdAt: string;
   items: OrderLineItem[];
+  /** Set by the shipping job, e.g. "Ajex - Ready For Delivery". */
+  shippingStatus?: string;
+  shippingCarrier?: string;
+  onHold?: boolean;
+  labelPrinted?: boolean;
+  cancelled?: { reason: string; by: string; at: string };
 }
 
 export interface CustomerProfile {

@@ -3,6 +3,13 @@ import { AuditLog } from './audit';
 import { AuthService, User } from './auth';
 import { can, isRole, Permission, Role } from './rbac';
 import { OmsStore, SHORTAGE_REASONS } from './store';
+import { JobKind, JobQueue, summarize } from './jobs';
+import { CARRIERS } from './gates';
+
+/** Same as the order grid page size in the plan. */
+const MAX_JOB_ORDERS = 300;
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 export interface AppDeps {
   store: OmsStore;
@@ -18,6 +25,25 @@ const CSRF_VALUE = 'oms';
 
 export function createHandler(deps: AppDeps) {
   const { store, auth, audit } = deps;
+
+  const jobs = new JobQueue(
+    (job, orderId) => {
+      const ctx = { userProcess: job.userProcess, fromApp: job.fromApp };
+      return job.kind === 'shipping' ? store.shipOne(orderId, job.carrier ?? '', ctx) : store.printLabelOne(orderId, ctx);
+    },
+    (job) => {
+      const s = summarize(job);
+      audit.append({
+        actor: job.actor,
+        role: job.role,
+        action: 'job.' + job.kind,
+        target: job.id,
+        outcome: 'ok',
+        ip: 'job-runner',
+        detail: { total: job.total, ok: s.ok, skipped: s.skipped, failed: s.failed, userProcess: job.userProcess, carrier: job.carrier ?? '' },
+      });
+    }
+  );
 
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, {
@@ -246,6 +272,84 @@ export function createHandler(deps: AppDeps) {
           detail: { orderId, sku: result.value.sku, missingQty: result.value.missingQty, reason: result.value.reason },
         });
         return send(res, 201, { shortage: result.value });
+      }
+
+      // ---- order actions (cancel, hold, unhold) ----
+      const actionMatch = path.match(/^\/api\/orders\/([^/]+)\/(cancel|hold|unhold)$/);
+      if (method === 'POST' && actionMatch) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        const orderId = decodeURIComponent(actionMatch[1]);
+        const verb = actionMatch[2];
+        const perm: Permission = verb === 'cancel' ? 'orders:cancel' : 'orders:hold';
+        if (!authorize(user, perm, 'order.' + verb, orderId, req, res)) return;
+        const body = (await readBody(req)) as { reason?: unknown; userProcess?: unknown; fromApp?: unknown };
+        const ctx = { userProcess: str(body.userProcess).trim(), fromApp: str(body.fromApp).trim() };
+        const result =
+          verb === 'cancel'
+            ? store.cancel(orderId, str(body.reason), user.username, ctx)
+            : store.hold(orderId, ctx, verb === 'unhold');
+        audit.append({
+          actor: user.username, role: user.role, action: 'order.' + verb, target: orderId,
+          outcome: result.ok ? 'ok' : 'failed', ip: ipOf(req),
+          detail: result.ok ? { userProcess: ctx.userProcess, fromApp: ctx.fromApp } : { code: result.code },
+        });
+        if (!result.ok) return send(res, 409, { error: result.code, message: result.message });
+        return send(res, 200, { order: result.value });
+      }
+
+      // ---- bulk jobs (shipping, labels) ----
+      if (method === 'POST' && (path === '/api/jobs/shipping' || path === '/api/jobs/labels')) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        const kind: JobKind = path.endsWith('/shipping') ? 'shipping' : 'labels';
+        const perm: Permission = kind === 'shipping' ? 'shipping:bulk' : 'labels:print';
+        if (!authorize(user, perm, 'job.submit.' + kind, kind, req, res)) return;
+        const body = (await readBody(req)) as {
+          orderIds?: unknown; carrier?: unknown; userProcess?: unknown; fromApp?: unknown; idempotencyKey?: unknown;
+        };
+        const orderIds = Array.isArray(body.orderIds)
+          ? Array.from(new Set(body.orderIds.filter((x): x is string => typeof x === 'string' && x.length > 0)))
+          : [];
+        const userProcess = str(body.userProcess).trim();
+        const idempotencyKey = str(body.idempotencyKey).trim();
+        const carrier = str(body.carrier).trim();
+        if (orderIds.length < 1 || orderIds.length > MAX_JOB_ORDERS) {
+          return send(res, 400, { error: 'invalid_body', message: 'عدد الطلبات يجب أن يكون بين 1 و' + MAX_JOB_ORDERS + '.' });
+        }
+        if (!userProcess || !idempotencyKey) {
+          return send(res, 400, { error: 'invalid_body', message: 'مطلوب User Process ومفتاح تكرار (idempotencyKey).' });
+        }
+        if (kind === 'shipping' && !(CARRIERS as readonly string[]).includes(carrier)) {
+          return send(res, 400, { error: 'invalid_carrier' });
+        }
+        const { job, created } = jobs.submit({
+          kind,
+          actor: user.username,
+          role: user.role,
+          userProcess,
+          fromApp: str(body.fromApp).trim() || undefined,
+          carrier: kind === 'shipping' ? carrier : undefined,
+          idempotencyKey,
+          orderIds,
+        });
+        if (created) {
+          audit.append({
+            actor: user.username, role: user.role, action: 'job.submit.' + kind, target: job.id,
+            outcome: 'ok', ip: ipOf(req), detail: { total: job.total, userProcess },
+          });
+        }
+        return send(res, created ? 202 : 200, { job, created });
+      }
+
+      const jobMatch = path.match(/^\/api\/jobs\/([^/]+)$/);
+      if (method === 'GET' && jobMatch) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'orders:view', 'job.read', jobMatch[1], req, res)) return;
+        const job = jobs.get(decodeURIComponent(jobMatch[1]));
+        if (!job) return send(res, 404, { error: 'not_found' });
+        return send(res, 200, { job });
       }
 
       // ---- audit ----
