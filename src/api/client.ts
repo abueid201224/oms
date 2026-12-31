@@ -52,4 +52,14 @@ export const api = {
   scan: (orderId: string, barcode: string) =>
     request<any>('POST', `/api/orders/${encodeURIComponent(orderId)}/scan`, { barcode }),
   audit: () => request<any>('GET', '/api/audit'),
+  ordersPage: (offset: number, limit: number) =>
+    request<any>('GET', '/api/orders?offset=' + offset + '&limit=' + limit),
+  cancel: (orderId: string, body: { reason: string; userProcess: string; fromApp?: string }) =>
+    request<any>('POST', '/api/orders/' + encodeURIComponent(orderId) + '/cancel', body),
+  hold: (orderId: string, body: { userProcess: string; fromApp?: string }, unhold = false) =>
+    request<any>('POST', '/api/orders/' + encodeURIComponent(orderId) + (unhold ? '/unhold' : '/hold'), body),
+  submitJob: (kind: 'shipping' | 'labels', body: Record<string, unknown>) =>
+    request<any>('POST', '/api/jobs/' + kind, body),
+  job: (id: string) => request<any>('GET', '/api/jobs/' + encodeURIComponent(id)),
+  retryErp: () => request<any>('POST', '/api/erp/retry'),
 };

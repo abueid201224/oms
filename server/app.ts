@@ -202,6 +202,29 @@ export function createHandler(deps: AppDeps) {
       }
 
       // ---- orders ----
+      if (method === 'GET' && path === '/api/orders') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'orders:view', 'orders.page', 'orders', req, res)) return;
+        const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset') ?? 0)) || 0);
+        const requested = Math.floor(Number(url.searchParams.get('limit') ?? MAX_JOB_ORDERS)) || MAX_JOB_ORDERS;
+        const limit = Math.min(MAX_JOB_ORDERS, Math.max(1, requested));
+        const page = store.ordersPage(offset, limit);
+        return send(res, 200, { total: page.total, offset, limit, orders: page.orders });
+      }
+
+      if (method === 'POST' && path === '/api/erp/retry') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'erp:retry', 'erp.retry', 'outbox', req, res)) return;
+        const result = store.retryErp();
+        audit.append({
+          actor: user.username, role: user.role, action: 'erp.retry', target: 'outbox',
+          outcome: 'ok', ip: ipOf(req), detail: { recovered: result.recoveredCount, stillFailed: result.stillFailed },
+        });
+        return send(res, 200, result);
+      }
+
       if (method === 'POST' && path === '/api/orders') {
         const user = authenticate(req, res);
         if (!user) return;

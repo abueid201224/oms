@@ -17,6 +17,7 @@ import {
   generate1000Skus,
 } from '../src/data/catalogSeeder';
 import { checkGates, firstBlocking, GateContext, GatedAction } from './gates';
+import { retryErpQueue } from '../src/services/erp/erpMiddleware';
 import type { JobResult } from './jobs';
 
 export const SHORTAGE_REASONS = ['damaged', 'unavailable', 'description_mismatch', 'pricing_issue'] as const;
@@ -268,6 +269,19 @@ export class OmsStore {
     if (!g.ok) return { orderId, status: 'failed', code: g.code, message: g.message };
     this.orderMap.set(orderId, { ...g.value, labelPrinted: true });
     return { orderId, status: 'ok', message: 'LBL-' + g.value.awbNumber };
+  }
+
+  /** Retries failed ERP events. Events are updated in place; none are removed. */
+  retryErp(): { recoveredCount: number; stillFailed: number } {
+    const { updated, recoveredCount } = retryErpQueue(this.outboxList, this.erpOffline);
+    this.outboxList = updated;
+    return { recoveredCount, stillFailed: updated.filter((e) => e.status !== 'Synced').length };
+  }
+
+  /** One page of orders, newest first. Page size is capped by the caller. */
+  ordersPage(offset: number, limit: number): { total: number; orders: StoreOrder[] } {
+    const newestFirst = this.orders.reverse();
+    return { total: newestFirst.length, orders: newestFirst.slice(offset, offset + limit) };
   }
 
   snapshot() {

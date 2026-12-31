@@ -11,6 +11,7 @@ export const PERMISSIONS = [
   'orders:cancel',
   'shipping:bulk',
   'labels:print',
+  'erp:retry',
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -38,7 +39,15 @@ const OPERATOR: Permission[] = [
 export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
   operator: OPERATOR,
   warehouse_supervisor: [...OPERATOR, 'shortage:approve', 'orders:cancel'],
-  warehouse_manager: [...OPERATOR, 'shortage:approve', 'orders:cancel', 'orders:create', 'reports:view', 'audit:read'],
+  warehouse_manager: [
+    ...OPERATOR,
+    'shortage:approve',
+    'orders:cancel',
+    'orders:create',
+    'reports:view',
+    'audit:read',
+    'erp:retry',
+  ],
   sales: ['catalog:view', 'orders:view', 'orders:create'],
   returns_specialist: ['catalog:view', 'orders:view'],
   accountant: ['orders:view', 'reports:view'],

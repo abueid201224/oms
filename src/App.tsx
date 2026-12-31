@@ -11,6 +11,7 @@ import {
   ShoppingBag,
   Store,
   Users,
+  ClipboardList,
   LogOut,
   ShieldCheck,
   Workflow,
@@ -26,6 +27,7 @@ import {
 import { api, ROLE_LABELS, SessionUser } from './api/client';
 import { LoginPage } from './pages/LoginPage';
 import { AuditPage } from './pages/AuditPage';
+import { OrdersGridPage } from './pages/OrdersGridPage';
 import { can, Permission } from '../server/rbac';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { CatalogPage } from './pages/CatalogPage';
@@ -63,6 +65,7 @@ const ADMIN_NAV: { id: AdminTabId; label: string; subtitle: string; icon: typeof
   { id: 'reports', label: 'التقارير والتحليلات', subtitle: '12 شهراً · الجنس والعمر', icon: BarChart3 },
   { id: 'integrations', label: 'إدارة التكامل (ERP)', subtitle: 'Oracle / SAP / Odoo Outbox', icon: Workflow },
   { id: 'sandbox', label: 'بيئة الاختبار (QA Sandbox)', subtitle: 'المحاكاة واختبارات الضغط', icon: FlaskConical },
+  { id: 'grid', label: 'شاشة الطلبات (Orders Grid)', subtitle: 'الشحن والطباعة والإلغاء الجماعي', icon: ClipboardList },
   { id: 'audit', label: 'سجل التدقيق', subtitle: 'الأحداث والرفض وسلامة السلسلة', icon: ShieldCheck },
 ];
 
@@ -77,6 +80,7 @@ const TAB_PERMISSION: Record<AdminTabId, Permission> = {
   integrations: 'orders:view',
   sandbox: 'users:manage',
   audit: 'audit:read',
+  grid: 'orders:view',
 };
 
 function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void }) {
@@ -150,22 +154,12 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
     return 'RUH';
   };
 
-  const handleBulkUpdateSkus = (
+    const handleBulkUpdateSkus = (
     skuIds: string[],
     patch: { newPriceSar?: number; addStock?: number; warehouse?: WarehouseCode }
   ) => {
-    const idSet = new Set(skuIds);
-    setSkus((prev) =>
-      prev.map((item) => {
-        if (!idSet.has(item.sku)) return item;
-        const nextPrice = patch.newPriceSar !== undefined ? patch.newPriceSar : item.priceSar;
-        const nextStock = { ...item.stock };
-        if (patch.addStock !== undefined && patch.warehouse) {
-          nextStock[patch.warehouse] = Math.max(0, nextStock[patch.warehouse] + patch.addStock);
-        }
-        return { ...item, priceSar: nextPrice, stock: nextStock };
-      })
-    );
+    // Not persisted yet: these actions have no server endpoint. Say so instead of changing local state that a refresh would undo.
+    setStateError('هذا الإجراء غير متصل بالخادم بعد، ولم يُحفظ.');
   };
 
   const handlePlaceOrder = async (payload: {
@@ -221,8 +215,9 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
     return { ok: true, orderId: order.id, message: 'تم تأكيد الطلب ' + order.id + ' وخصم المخزون على الخادم.' };
   };
 
-  const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
+    const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
+    // Not persisted yet: these actions have no server endpoint. Say so instead of changing local state that a refresh would undo.
+    setStateError('هذا الإجراء غير متصل بالخادم بعد، ولم يُحفظ.');
   };
 
   const handleScanOrderBarcode = async (orderId: string, barcode: string): Promise<{ ok: boolean; message: string }> => {
@@ -238,23 +233,23 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
     return { ok: true, message: r.data.message };
   };
 
-  const handleCompleteOrderPacking = (orderId: string) => {
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: 'Shipped' } : o)));
+    const handleCompleteOrderPacking = (orderId: string) => {
+    // Not persisted yet: these actions have no server endpoint. Say so instead of changing local state that a refresh would undo.
+    setStateError('هذا الإجراء غير متصل بالخادم بعد، ولم يُحفظ.');
   };
 
-  const handleAssignSmartWarehouse = (orderId: string, warehouse: WarehouseCode) => {
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? { ...o, items: o.items.map((it) => ({ ...it, warehouse })) }
-          : o
-      )
-    );
+    const handleAssignSmartWarehouse = (orderId: string, warehouse: WarehouseCode) => {
+    // Not persisted yet: these actions have no server endpoint. Say so instead of changing local state that a refresh would undo.
+    setStateError('هذا الإجراء غير متصل بالخادم بعد، ولم يُحفظ.');
   };
 
-  const handleRetryQueue = () => {
-    const { updated } = retryErpQueue(outbox, erpOffline);
-    setOutbox(updated);
+  // ERP retry is server-side: the server updates the outbox and writes the audit entry.
+  const handleRetryQueue = async () => {
+    const r = await api.retryErp();
+    if (r.status === 401) return onLogout();
+    if (r.status === 403) return setStateError('لا تملك صلاحية إعادة محاولة ERP.');
+    if (r.status !== 200) return setStateError('تعذرت إعادة المحاولة.');
+    await refreshState();
   };
 
   // Resets only client-side demo state; server orders are reloaded, not regenerated.
@@ -492,6 +487,9 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
                   onRunDuplicateBarcodeTest={handleRunDuplicateBarcodeTest}
                   onResetSandbox={handleResetSandbox}
                 />
+              )}
+              {activeTab === 'grid' && (
+                <OrdersGridPage role={user.role} onChanged={refreshState} onUnauthorized={onLogout} />
               )}
               {activeTab === 'audit' && <AuditPage />}
             </>

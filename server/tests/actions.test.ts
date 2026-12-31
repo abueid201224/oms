@@ -57,6 +57,7 @@ async function setup(orders: (skus: SimpleSku[]) => StoreOrder[]): Promise<Harne
   auth.addUser('ops', PW, 'operator');
   auth.addUser('sup', PW, 'warehouse_supervisor');
   auth.addUser('sales', PW, 'sales');
+  auth.addUser('mgr', PW, 'warehouse_manager');
   const audit = new AuditLog();
   const skus = generate1000Skus();
   const store = new OmsStore({ skus, orders: orders(skus), outbox: [] });
@@ -254,6 +255,44 @@ test('audit chain stays valid and records every job with its counts', async () =
     assert.equal(entry!.detail.ok, 1);
     assert.equal(entry!.detail.failed, 0);
     assert.equal(entry!.detail.carrier, 'BARQ');
+  } finally {
+    await h.close();
+  }
+});
+
+test("ERP retry: operator refused, manager allowed and audited", async () => {
+  const h = await setup((skus) => [makeOrder(skus[9], "MAG-E1")]);
+  try {
+    await login(h, "ops");
+    await login(h, "mgr");
+    assert.equal((await call(h, "ops", "POST", "/api/erp/retry")).status, 403);
+    const ok = await call(h, "mgr", "POST", "/api/erp/retry");
+    assert.equal(ok.status, 200);
+    assert.equal(typeof ok.json.recoveredCount, "number");
+    assert.equal(typeof ok.json.stillFailed, "number");
+    assert.ok(h.audit.rawEntries().some((e) => e.action === "erp.retry" && e.outcome === "ok"));
+  } finally {
+    await h.close();
+  }
+});
+
+test("orders page: envelope with total, page size capped at 300", async () => {
+  const h = await setup((skus) => [
+    makeOrder(skus[10], "MAG-P1"),
+    makeOrder(skus[11], "MAG-P2"),
+    makeOrder(skus[12], "MAG-P3"),
+  ]);
+  try {
+    await login(h, "sales");
+    const page = await call(h, "sales", "GET", "/api/orders?limit=2&offset=0");
+    assert.equal(page.status, 200);
+    assert.equal(page.json.total, 3);
+    assert.equal(page.json.orders.length, 2);
+    assert.equal(page.json.limit, 2);
+    const capped = await call(h, "sales", "GET", "/api/orders?limit=9999");
+    assert.equal(capped.json.limit, 300);
+    const tail = await call(h, "sales", "GET", "/api/orders?limit=2&offset=2");
+    assert.equal(tail.json.orders.length, 1);
   } finally {
     await h.close();
   }
