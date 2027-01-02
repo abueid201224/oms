@@ -3,9 +3,14 @@ import { AuditLog } from './audit';
 import { AuthService, User } from './auth';
 import { can, isRole, Permission, Role } from './rbac';
 import { OmsStore, SHORTAGE_REASONS } from './store';
-import { JobKind, JobQueue, summarize } from './jobs';
+import { JobKind, JobQueue, PersistedJobs, summarize } from './jobs';
 import { CARRIERS } from './gates';
 import { roleCatalog, roleProfile } from './roles';
+import { DEPARTMENTS, DEPARTMENT_TITLES_AR, canViewDepartment, departmentsFor, type Department } from './reports/access';
+import { parseFilters } from './reports/filters';
+import { datasetFromState, type ReportDataset } from './reports/dataset';
+import { buildDepartmentReport } from './reports/metrics';
+import { reportToCsv } from './reports/csv';
 import { ErpAdapterConfig } from './integrations/erpAdapter';
 import { MyFatoorahConfig, verifyMyFatoorahSignature } from './integrations/myfatoorahAdapter';
 import { AiProbeModel, runAiBoundaryBenchmark } from './ai/boundaryBenchmark';
@@ -23,6 +28,10 @@ export interface AppDeps {
   secureCookie?: boolean;
   trustProxy?: boolean;
   jobsFile?: string;
+  /** Database mode: the saved job index and a hook that receives every change. */
+  jobsPersist?: { initial: PersistedJobs; hook: (state: PersistedJobs) => void };
+  /** Database mode: builds the report dataset from the database rows. */
+  loadReportDataset?: () => Promise<ReportDataset>;
   erpAdapterConfig?: ErpAdapterConfig;
   myfatoorahConfig?: MyFatoorahConfig;
 }
@@ -53,7 +62,9 @@ export function createHandler(deps: AppDeps) {
       });
     },
     25,
-    deps.jobsFile
+    deps.jobsPersist ? undefined : deps.jobsFile,
+    deps.jobsPersist?.hook,
+    deps.jobsPersist?.initial
   );
 
   const cookieFlags = (req: IncomingMessage): string[] => {
@@ -243,7 +254,7 @@ export function createHandler(deps: AppDeps) {
               deps.myfatoorahConfig?.apiBase && deps.myfatoorahConfig?.apiKey
                 ? 'live_http'
                 : 'sandbox_gateway',
-            persistenceActive: Boolean(deps.jobsFile),
+            persistenceActive: Boolean(deps.jobsFile || deps.jobsPersist),
           },
         });
       }
@@ -701,6 +712,63 @@ export function createHandler(deps: AppDeps) {
           });
           return send(res, 409, { error: code });
         }
+      }
+
+      // ---- reports: the department must be in the user's access map ----
+      if (method === 'GET' && (path === '/api/reports/departments' || path === '/api/reports' || path === '/api/reports/export')) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        // Access is decided per department (server/reports/access.ts). A user with no department is refused outright.
+        if (departmentsFor(user.role).length === 0) {
+          audit.append({ actor: user.username, role: user.role, action: 'reports.view', target: 'reports', outcome: 'denied', ip: ipOf(req) });
+          return send(res, 403, { error: 'forbidden', message: 'لا تملك صلاحية عرض أي تقرير.' });
+        }
+        if (path === '/api/reports/departments') {
+          return send(res, 200, {
+            departments: departmentsFor(user.role).map((d) => ({ key: d, titleAr: DEPARTMENT_TITLES_AR[d] })),
+          });
+        }
+        const url = new URL(req.url ?? '/', 'http://localhost');
+        const department = url.searchParams.get('department') ?? '';
+        if (!(DEPARTMENTS as readonly string[]).includes(department)) {
+          return send(res, 400, { error: 'invalid_department', message: 'القسم غير معروف.' });
+        }
+        const dept = department as Department;
+        if (!canViewDepartment(user.role, dept)) {
+          audit.append({ actor: user.username, role: user.role, action: 'reports.view', target: dept, outcome: 'denied', ip: ipOf(req), detail: { department: dept } });
+          return send(res, 403, { error: 'forbidden', message: 'لا تملك صلاحية عرض هذا التقرير.' });
+        }
+        const parsed = parseFilters(Object.fromEntries(url.searchParams.entries()));
+        if (!parsed.ok) return send(res, 400, { error: parsed.code, field: parsed.field, message: parsed.message });
+
+        const dataset = deps.loadReportDataset
+          ? await deps.loadReportDataset()
+          : datasetFromState(store.toPersistedState(), audit.list(audit.count()).reverse(), audit.verify().ok);
+        const report = buildDepartmentReport(dept, dataset, parsed.value);
+        audit.append({
+          actor: user.username,
+          role: user.role,
+          action: 'reports.view',
+          target: dept,
+          outcome: 'ok',
+          ip: ipOf(req),
+          detail: { department: dept, format: path === '/api/reports/export' ? 'csv' : 'json' },
+        });
+
+        if (path === '/api/reports/export') {
+          if (url.searchParams.get('format') !== 'csv') {
+            return send(res, 400, { error: 'invalid_format', message: 'الصيغة المدعومة هي csv فقط.' });
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="report-${dept}.csv"`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(reportToCsv(report));
+          return;
+        }
+        return send(res, 200, report);
       }
 
       // ---- roles (admin) ----

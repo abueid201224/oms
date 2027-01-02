@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/services/erp/erpMiddleware.test.ts src/services/inventory/reserveStock.test.ts src/services/fulfillment/scan.test.ts server/tests/api.test.ts server/tests/actions.test.ts server/tests/normative.test.ts server/tests/users.test.ts",
+    "test": "tsx --test src/services/erp/erpMiddleware.test.ts src/services/inventory/reserveStock.test.ts src/services/fulfillment/scan.test.ts server/tests/api.test.ts server/tests/actions.test.ts server/tests/normative.test.ts server/tests/users.test.ts server/tests/reports.test.ts server/tests/reports-api.test.ts server/tests/db.integration.test.ts",
     "dev:api": "tsx watch server/index.ts",
     "start": "tsx server.ts",
     "loadtest": "tsx loadtest/run.ts",
@@ -20,6 +20,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "lucide-react": "^0.546.0",
+    "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0"
@@ -27,6 +28,7 @@
   "devDependencies": {
     "@rolldown/plugin-babel": "^0.2.4",
     "@types/node": "^22.14.0",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "babel-plugin-react-compiler": "^1.0.0",

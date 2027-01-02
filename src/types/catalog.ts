@@ -5,6 +5,7 @@ export type AdminTabId =
   | 'customers'
   | 'inventory'
   | 'reports'
+  | 'report-center'
   | 'integrations'
   | 'sandbox'
   | 'audit'

@@ -63,7 +63,7 @@ export interface OrderInput {
   cart: CartItem[];
 }
 
-interface PersistedStoreState {
+export interface PersistedStoreState {
   skus: SimpleSku[];
   orders: StoreOrder[];
   outbox: ErpOutboxEvent[];
@@ -102,6 +102,7 @@ export class OmsStore {
   erpOffline = false;
   private seq = 0;
   private readonly persistFile?: string;
+  private readonly persistHook?: (state: PersistedStoreState) => void;
 
   constructor(seed?: {
     skus: SimpleSku[];
@@ -111,10 +112,15 @@ export class OmsStore {
     customers?: CustomerProfile[];
     payments?: PaymentTransaction[];
     persistFile?: string;
+    /** Database mode: a state already loaded by the caller. Takes precedence over persistFile. */
+    initialState?: PersistedStoreState;
+    /** Database mode: receives the full state after each change, instead of writing persistFile. */
+    persistHook?: (state: PersistedStoreState) => void;
   }) {
     this.persistFile = seed?.persistFile;
-    if (this.persistFile) {
-      const snap = readJsonSnapshot<PersistedStoreState>(this.persistFile);
+    this.persistHook = seed?.persistHook;
+    const snap = seed?.initialState ?? (this.persistFile ? readJsonSnapshot<PersistedStoreState>(this.persistFile) : undefined);
+    {
       if (snap) {
         this.skus = snap.skus;
         for (const o of snap.orders) this.orderMap.set(o.id, o);
@@ -151,9 +157,9 @@ export class OmsStore {
     this.persist();
   }
 
-  private persist(): void {
-    if (!this.persistFile) return;
-    writeJsonSnapshotAtomic(this.persistFile, {
+  /** The full persisted state. Used by the file and database writers and by reports. */
+  toPersistedState(): PersistedStoreState {
+    return {
       skus: this.skus,
       orders: this.orders,
       outbox: this.outboxList,
@@ -165,7 +171,17 @@ export class OmsStore {
       erpSystem: this.erpSystem,
       erpOffline: this.erpOffline,
       seq: this.seq,
-    } satisfies PersistedStoreState);
+    };
+  }
+
+  private persist(): void {
+    if (!this.persistFile && !this.persistHook) return;
+    const state = this.toPersistedState();
+    if (this.persistHook) {
+      this.persistHook(state);
+      return;
+    }
+    writeJsonSnapshotAtomic(this.persistFile!, state);
   }
 
   /** Oldest first. */

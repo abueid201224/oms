@@ -49,6 +49,7 @@ async function main() {
       OMS_AUDIT_FILE: join(dir, 'audit.jsonl'),
       OMS_STATE_FILE: join(dir, 'oms-state.json'),
       OMS_JOBS_FILE: join(dir, 'jobs.json'),
+      OMS_USERS_FILE: join(dir, 'users.json'),
       NODE_ENV: 'production',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
