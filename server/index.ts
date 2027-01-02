@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import process from 'node:process';
 import { AuditLog } from './audit';
@@ -24,6 +24,41 @@ const webDir = process.env.OMS_WEB_DIR ?? './dist';
 const adminUser = process.env.OMS_ADMIN_USER ?? 'admin';
 const production = process.env.NODE_ENV === 'production';
 const databaseUrl = process.env.DATABASE_URL;
+
+/**
+ * Holds a mutating response until its change is stored. The status and body are sent only after the flush
+ * succeeds, so a client never sees success for a change that is still only in memory. If the save fails the
+ * client gets 503 and is told to check the state before retrying.
+ */
+function holdUntilDurable(res: ServerResponse, writer: DbWriter, syncAccounts: () => void): void {
+  const realWriteHead = res.writeHead.bind(res) as (...args: unknown[]) => ServerResponse;
+  const realEnd = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+  let head: unknown[] | undefined;
+  res.writeHead = ((...args: unknown[]) => {
+    head = args;
+    return res;
+  }) as typeof res.writeHead;
+  res.end = ((...args: unknown[]) => {
+    // Accounts can change during the request, so copy them into the writer before the flush.
+    syncAccounts();
+    writer.flush().then(
+      () => {
+        if (head) realWriteHead(...head);
+        realEnd(...args);
+      },
+      () => {
+        realWriteHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        realEnd(
+          JSON.stringify({
+            error: 'persist_failed',
+            message: 'تعذّر تأكيد حفظ التغيير في قاعدة البيانات. تحقّق من حالة الطلب قبل إعادة المحاولة.',
+          })
+        );
+      }
+    );
+    return res;
+  }) as typeof res.end;
+}
 
 async function main() {
   const auth = new AuthService();
@@ -103,17 +138,17 @@ async function main() {
   const server = createServer((req, res) => {
     const path = (req.url ?? '/').split('?')[0];
     if (path.startsWith('/api/')) {
-      // Accounts change only through the API, so save them after any successful change.
+      // Accounts change only through the API, so save them after any successful change (file mode).
       res.on('finish', () => {
-        if (req.method !== 'GET' && res.statusCode < 400) {
+        if (!writer && req.method !== 'GET' && res.statusCode < 400) {
           try {
-            if (writer) writer.setUsers(auth.exportUsers());
-            else writeJsonSnapshotAtomic(usersFile, auth.exportUsers(), 0o600);
+            writeJsonSnapshotAtomic(usersFile, auth.exportUsers(), 0o600);
           } catch (err) {
             console.error('[persist] users save failed:', (err as Error).message);
           }
         }
       });
+      if (writer && req.method !== 'GET') holdUntilDurable(res, writer, () => writer!.setUsers(auth.exportUsers()));
       void handle(req, res);
       return;
     }

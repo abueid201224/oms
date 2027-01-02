@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/services/erp/erpMiddleware.test.ts src/services/inventory/reserveStock.test.ts src/services/fulfillment/scan.test.ts server/tests/api.test.ts server/tests/actions.test.ts server/tests/normative.test.ts server/tests/users.test.ts server/tests/reports.test.ts server/tests/reports-api.test.ts server/tests/db.integration.test.ts",
+    "test": "tsx --test src/services/erp/erpMiddleware.test.ts src/services/inventory/reserveStock.test.ts src/services/fulfillment/scan.test.ts server/tests/api.test.ts server/tests/actions.test.ts server/tests/normative.test.ts server/tests/users.test.ts server/tests/reports.test.ts server/tests/reports-api.test.ts server/tests/db.integration.test.ts server/tests/durability.test.ts",
     "dev:api": "tsx watch server/index.ts",
     "start": "tsx server.ts",
     "loadtest": "tsx loadtest/run.ts",
