@@ -322,17 +322,19 @@ function buildScenarioSpecs(): ScenarioSpec[] {
       }),
       runDeterministic: () => {
         const skus = generate1000Skus();
+        // Pick a SKU with at least two units in Riyadh. The first SKU has one, so the order would be refused for oversell.
+        const target = skus.find((x) => (x.stock.RUH ?? 0) >= 2 && x.priceSar > 0) ?? skus[0];
         const store = new OmsStore({ skus, orders: [], outbox: [] });
         const o = store.placeOrder({
           customerName: 'عميل عجز',
           phone: '0552221100',
           city: 'الرياض',
           paymentMethod: 'مدى',
-          cart: [{ sku: skus[0].sku, qty: 2 }],
+          cart: [{ sku: target.sku, qty: 2 }],
         });
         if (!o.ok) return { passed: false, detailAr: 'تعذر إنشاء طلب الاختبار.' };
-        const bad = store.approveShortage(o.value.id, skus[0].sku, 1, 'rain_water', 'sup');
-        const good = store.approveShortage(o.value.id, skus[0].sku, 1, 'damaged', 'sup');
+        const bad = store.approveShortage(o.value.id, target.sku, 1, 'rain_water', 'sup');
+        const good = store.approveShortage(o.value.id, target.sku, 1, 'damaged', 'sup');
         const passed = !bad.ok && bad.code === 'invalid_reason' && good.ok;
         return {
           passed,

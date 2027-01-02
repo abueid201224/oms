@@ -1,3 +1,4 @@
+import type { ProductBundle } from '../../src/types/catalog';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
@@ -176,8 +177,20 @@ test('allocatedSource: multi-warehouse split tracks picks and restores exact sou
 
 test('bundles: ordering a bundle expands components, deducts inventory, and blocks overselling', () => {
   const skus = generate1000Skus();
-  const bundles = createInitialBundles(skus);
-  const targetBundle = bundles[0];
+  // Fixture bundle: the seeder defines no bundles yet, so the test declares its own.
+  const targetBundle: ProductBundle = {
+    id: 'BDL-TEST-1',
+    bundleSku: 'BDL-TEST-1',
+    nameAr: 'حزمة اختبار',
+    description: 'fixture',
+    components: [
+      { sku: skus[0].sku, qty: 1 },
+      { sku: skus[1].sku, qty: 1 },
+    ],
+    bundlePriceSar: 100,
+    active: true,
+  };
+  const bundles: ProductBundle[] = [targetBundle];
   const compA = targetBundle.components[0].sku;
   const compB = targetBundle.components[1].sku;
 
