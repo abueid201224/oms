@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import process from 'node:process';
 import { AuditLog } from './audit';
@@ -24,6 +24,41 @@ const webDir = process.env.OMS_WEB_DIR ?? './dist';
 const adminUser = process.env.OMS_ADMIN_USER ?? 'admin';
 const production = process.env.NODE_ENV === 'production';
 const databaseUrl = process.env.DATABASE_URL;
+
+/**
+ * Holds a mutating response until its change is stored. The status and body are sent only after the flush
+ * succeeds, so a client never sees success for a change that is still only in memory. If the save fails the
+ * client gets 503 and is told to check the state before retrying.
+ */
+function holdUntilDurable(res: ServerResponse, writer: DbWriter, syncAccounts: () => void): void {
+  const realWriteHead = res.writeHead.bind(res) as (...args: unknown[]) => ServerResponse;
+  const realEnd = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+  let head: unknown[] | undefined;
+  res.writeHead = ((...args: unknown[]) => {
+    head = args;
+    return res;
+  }) as typeof res.writeHead;
+  res.end = ((...args: unknown[]) => {
+    // Accounts can change during the request, so copy them into the writer before the flush.
+    syncAccounts();
+    writer.flush().then(
+      () => {
+        if (head) realWriteHead(...head);
+        realEnd(...args);
+      },
+      () => {
+        realWriteHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        realEnd(
+          JSON.stringify({
+            error: 'persist_failed',
+            message: 'تعذّر تأكيد حفظ التغيير في قاعدة البيانات. تحقّق من حالة الطلب قبل إعادة المحاولة.',
+          })
+        );
+      }
+    );
+    return res;
+  }) as typeof res.end;
+}
 
 async function main() {
   const auth = new AuthService();
@@ -83,6 +118,8 @@ async function main() {
     auth,
     audit,
     secureCookie: production,
+    // The service runs behind a platform proxy, so the client address comes from the forwarded header.
+    trustProxy: true,
     jobsFile: writer ? undefined : jobsFile,
     jobsPersist: writer
       ? { initial: jobsToPersisted(savedJobs), hook: (state) => writer!.setJobs(state.jobs) }
@@ -99,30 +136,57 @@ async function main() {
   });
 
   const serveStatic = createStaticHandler(webDir);
+  // Development serves the front end through Vite for hot reload. Production serves the built files.
+  const vite = !production
+    ? await (await import('vite')).createServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR !== 'true',
+          watch: process.env.DISABLE_HMR === 'true' ? null : {},
+        },
+        appType: 'spa',
+      })
+    : null;
 
   const server = createServer((req, res) => {
     const path = (req.url ?? '/').split('?')[0];
     if (path.startsWith('/api/')) {
-      // Accounts change only through the API, so save them after any successful change.
+      // Accounts change only through the API, so save them after any successful change (file mode).
       res.on('finish', () => {
-        if (req.method !== 'GET' && res.statusCode < 400) {
+        if (!writer && req.method !== 'GET' && res.statusCode < 400) {
           try {
-            if (writer) writer.setUsers(auth.exportUsers());
-            else writeJsonSnapshotAtomic(usersFile, auth.exportUsers(), 0o600);
+            writeJsonSnapshotAtomic(usersFile, auth.exportUsers(), 0o600);
           } catch (err) {
             console.error('[persist] users save failed:', (err as Error).message);
           }
         }
       });
-      void handle(req, res);
+      if (writer && req.method !== 'GET') holdUntilDurable(res, writer, () => writer!.setUsers(auth.exportUsers()));
+      void handle(req, res).catch((err) => {
+        console.error('[api] unhandled error:', err);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'internal' }));
+        }
+      });
+      return;
+    }
+    if (vite) {
+      vite.middlewares(req, res, (err?: unknown) => {
+        if (err) console.error('[vite] middleware error:', err);
+        if (!res.writableEnded) {
+          res.statusCode = err ? 500 : 404;
+          res.end(err ? 'Internal Server Error' : 'Not Found');
+        }
+      });
       return;
     }
     serveStatic(req, res);
   });
 
-  server.listen(port, () => {
+  server.listen(port, '0.0.0.0', () => {
     console.log(
-      `OMS listening on http://localhost:${port} (API: /api, pages: ${webDir}, storage: ${pool ? 'postgres' : 'files'})`
+      `OMS listening on http://0.0.0.0:${port} (API: /api, ${vite ? 'dev: vite' : `pages: ${webDir}`}, storage: ${pool ? 'postgres' : 'files'})`
     );
   });
 
