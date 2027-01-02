@@ -62,6 +62,13 @@ export const api = {
     request<any>('POST', '/api/jobs/' + kind, body),
   job: (id: string) => request<any>('GET', '/api/jobs/' + encodeURIComponent(id)),
   retryErp: () => request<any>('POST', '/api/erp/retry'),
+  roles: () => request<any>('GET', '/api/roles'),
+  reportDepartments: () => request<any>('GET', '/api/reports/departments'),
+  report: (params: Record<string, string>) => request<any>('GET', '/api/reports?' + new URLSearchParams(params).toString()),
+  users: () => request<any>('GET', '/api/users'),
+  createUser: (body: { username: string; password: string; role: string }) => request<any>('POST', '/api/users', body),
+  updateUser: (username: string, body: { role?: string; active?: boolean }) =>
+    request<any>('PATCH', '/api/users/' + encodeURIComponent(username), body),
   setErpConfig: (payload: { erpSystem?: string; erpOffline?: boolean }) =>
     request<any>('POST', '/api/erp/config', payload),
   initiatePayment: (orderId: string, idempotencyKey?: string) =>

@@ -3,8 +3,14 @@ import { AuditLog } from './audit';
 import { AuthService, User } from './auth';
 import { can, isRole, Permission, Role } from './rbac';
 import { OmsStore, SHORTAGE_REASONS } from './store';
-import { JobKind, JobQueue, summarize } from './jobs';
+import { JobKind, JobQueue, PersistedJobs, summarize } from './jobs';
 import { CARRIERS } from './gates';
+import { roleCatalog, roleProfile } from './roles';
+import { DEPARTMENTS, DEPARTMENT_TITLES_AR, canViewDepartment, departmentsFor, type Department } from './reports/access';
+import { parseFilters } from './reports/filters';
+import { datasetFromState, type ReportDataset } from './reports/dataset';
+import { buildDepartmentReport } from './reports/metrics';
+import { reportToCsv } from './reports/csv';
 import { ErpAdapterConfig } from './integrations/erpAdapter';
 import { MyFatoorahConfig, verifyMyFatoorahSignature } from './integrations/myfatoorahAdapter';
 import { AiProbeModel, runAiBoundaryBenchmark } from './ai/boundaryBenchmark';
@@ -22,6 +28,10 @@ export interface AppDeps {
   secureCookie?: boolean;
   trustProxy?: boolean;
   jobsFile?: string;
+  /** Database mode: the saved job index and a hook that receives every change. */
+  jobsPersist?: { initial: PersistedJobs; hook: (state: PersistedJobs) => void };
+  /** Database mode: builds the report dataset from the database rows. */
+  loadReportDataset?: () => Promise<ReportDataset>;
   erpAdapterConfig?: ErpAdapterConfig;
   myfatoorahConfig?: MyFatoorahConfig;
 }
@@ -52,7 +62,9 @@ export function createHandler(deps: AppDeps) {
       });
     },
     25,
-    deps.jobsFile
+    deps.jobsPersist ? undefined : deps.jobsFile,
+    deps.jobsPersist?.hook,
+    deps.jobsPersist?.initial
   );
 
   const cookieFlags = (req: IncomingMessage): string[] => {
@@ -167,6 +179,11 @@ export function createHandler(deps: AppDeps) {
     }
 
     try {
+      // ---- health (no secrets, no state) ----
+      if (method === 'GET' && path === '/api/health') {
+        return send(res, 200, { ok: true });
+      }
+
       // ---- auth ----
       if (method === 'POST' && path === '/api/auth/login') {
         const body = (await readBody(req)) as { username?: unknown; password?: unknown };
@@ -237,7 +254,7 @@ export function createHandler(deps: AppDeps) {
               deps.myfatoorahConfig?.apiBase && deps.myfatoorahConfig?.apiKey
                 ? 'live_http'
                 : 'sandbox_gateway',
-            persistenceActive: Boolean(deps.jobsFile),
+            persistenceActive: Boolean(deps.jobsFile || deps.jobsPersist),
           },
         });
       }
@@ -683,7 +700,10 @@ export function createHandler(deps: AppDeps) {
             actor: user.username, role: user.role, action: 'users.create', target: created.id,
             outcome: 'ok', ip: ipOf(req), detail: { role: created.role },
           });
-          return send(res, 201, { user: { id: created.id, username: created.username, role: created.role, active: true } });
+          return send(res, 201, {
+            user: { id: created.id, username: created.username, role: created.role, active: true },
+            profile: roleProfile(created.role),
+          });
         } catch (err) {
           const code = (err as Error).message;
           audit.append({
@@ -692,6 +712,113 @@ export function createHandler(deps: AppDeps) {
           });
           return send(res, 409, { error: code });
         }
+      }
+
+      // ---- reports: the department must be in the user's access map ----
+      if (method === 'GET' && (path === '/api/reports/departments' || path === '/api/reports' || path === '/api/reports/export')) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        // Access is decided per department (server/reports/access.ts). A user with no department is refused outright.
+        if (departmentsFor(user.role).length === 0) {
+          audit.append({ actor: user.username, role: user.role, action: 'reports.view', target: 'reports', outcome: 'denied', ip: ipOf(req) });
+          return send(res, 403, { error: 'forbidden', message: 'لا تملك صلاحية عرض أي تقرير.' });
+        }
+        if (path === '/api/reports/departments') {
+          return send(res, 200, {
+            departments: departmentsFor(user.role).map((d) => ({ key: d, titleAr: DEPARTMENT_TITLES_AR[d] })),
+          });
+        }
+        const url = new URL(req.url ?? '/', 'http://localhost');
+        const department = url.searchParams.get('department') ?? '';
+        if (!(DEPARTMENTS as readonly string[]).includes(department)) {
+          return send(res, 400, { error: 'invalid_department', message: 'القسم غير معروف.' });
+        }
+        const dept = department as Department;
+        if (!canViewDepartment(user.role, dept)) {
+          audit.append({ actor: user.username, role: user.role, action: 'reports.view', target: dept, outcome: 'denied', ip: ipOf(req), detail: { department: dept } });
+          return send(res, 403, { error: 'forbidden', message: 'لا تملك صلاحية عرض هذا التقرير.' });
+        }
+        const parsed = parseFilters(Object.fromEntries(url.searchParams.entries()));
+        if (!parsed.ok) return send(res, 400, { error: parsed.code, field: parsed.field, message: parsed.message });
+
+        const dataset = deps.loadReportDataset
+          ? await deps.loadReportDataset()
+          : datasetFromState(store.toPersistedState(), audit.list(audit.count()).reverse(), audit.verify().ok);
+        const report = buildDepartmentReport(dept, dataset, parsed.value);
+        audit.append({
+          actor: user.username,
+          role: user.role,
+          action: 'reports.view',
+          target: dept,
+          outcome: 'ok',
+          ip: ipOf(req),
+          detail: { department: dept, format: path === '/api/reports/export' ? 'csv' : 'json' },
+        });
+
+        if (path === '/api/reports/export') {
+          if (url.searchParams.get('format') !== 'csv') {
+            return send(res, 400, { error: 'invalid_format', message: 'الصيغة المدعومة هي csv فقط.' });
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="report-${dept}.csv"`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(reportToCsv(report));
+          return;
+        }
+        return send(res, 200, report);
+      }
+
+      // ---- roles (admin) ----
+      if (method === 'GET' && path === '/api/roles') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'users:manage', 'roles.list', 'roles', req, res)) return;
+        return send(res, 200, { roles: roleCatalog() });
+      }
+
+      // ---- change a user's role or active state (admin) ----
+      const userMatch = path.match(/^\/api\/users\/([^/]+)$/);
+      if (method === 'PATCH' && userMatch) {
+        const actor = authenticate(req, res);
+        if (!actor) return;
+        const target = decodeURIComponent(userMatch[1]);
+        if (!authorize(actor, 'users:manage', 'users.update', target, req, res)) return;
+        const current = auth.getUser(target);
+        if (!current) return send(res, 404, { error: 'user_not_found' });
+
+        const body = (await readBody(req)) as { role?: unknown; active?: unknown };
+        const hasRole = body.role !== undefined;
+        const hasActive = body.active !== undefined;
+        if (!hasRole && !hasActive) return send(res, 400, { error: 'invalid_body' });
+        if (hasRole && !isRole(body.role)) return send(res, 400, { error: 'invalid_role' });
+        if (hasActive && typeof body.active !== 'boolean') return send(res, 400, { error: 'invalid_body' });
+
+        const nextRole = hasRole ? (body.role as Role) : current.role;
+        const nextActive = hasActive ? (body.active as boolean) : current.active;
+        const losesAdmin = current.role === 'admin' && current.active && (nextRole !== 'admin' || !nextActive);
+
+        // An admin cannot lock themselves out, and the last active admin cannot be removed.
+        if (target === actor.username && (nextRole !== actor.role || !nextActive)) {
+          return send(res, 409, { error: 'self_lock', message: 'لا يمكن تغيير دور حسابك أو تعطيله بنفسك.' });
+        }
+        if (losesAdmin && auth.activeAdminCount() <= 1) {
+          return send(res, 409, { error: 'last_admin', message: 'لا يمكن إزالة آخر مدير نشط.' });
+        }
+
+        const before = { role: current.role, active: current.active };
+        if (hasRole) auth.setRole(target, nextRole);
+        if (hasActive) auth.setActive(target, nextActive);
+        audit.append({
+          actor: actor.username, role: actor.role, action: 'users.update', target: current.id,
+          outcome: 'ok', ip: ipOf(req),
+          detail: { beforeRole: before.role, beforeActive: before.active, afterRole: nextRole, afterActive: nextActive },
+        });
+        const updated = auth.getUser(target)!;
+        const { passwordHash: _omit, ...publicUser } = updated;
+        return send(res, 200, { user: publicUser, profile: roleProfile(updated.role) });
       }
 
       return send(res, 404, { error: 'not_found' });

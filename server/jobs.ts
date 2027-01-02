@@ -38,7 +38,7 @@ export interface JobSubmit {
   orderIds: string[];
 }
 
-interface PersistedJobs {
+export interface PersistedJobs {
   seq: number;
   jobs: Job[];
   byKey: [string, string][];
@@ -55,10 +55,13 @@ export class JobQueue {
     private runOne: (job: Job, orderId: string) => JobResult,
     private onDone: (job: Job) => void,
     private chunk = 25,
-    private readonly persistFile?: string
+    private readonly persistFile?: string,
+    /** Database mode: the caller loads the jobs it saved and receives each change here instead of a file. */
+    private readonly persistHook?: (state: PersistedJobs) => void,
+    initial?: PersistedJobs
   ) {
-    if (persistFile) {
-      const snap = readJsonSnapshot<PersistedJobs>(persistFile);
+    const snap = initial ?? (persistFile ? readJsonSnapshot<PersistedJobs>(persistFile) : undefined);
+    {
       if (snap) {
         this.seq = snap.seq ?? 0;
         this.jobs = new Map((snap.jobs ?? []).map((j) => [j.id, j]));
@@ -73,12 +76,17 @@ export class JobQueue {
   }
 
   private persist(): void {
-    if (!this.persistFile) return;
-    writeJsonSnapshotAtomic(this.persistFile, {
+    if (!this.persistFile && !this.persistHook) return;
+    const state: PersistedJobs = {
       seq: this.seq,
       jobs: Array.from(this.jobs.values()),
       byKey: Array.from(this.byKey.entries()),
-    } satisfies PersistedJobs);
+    };
+    if (this.persistHook) {
+      this.persistHook(state);
+      return;
+    }
+    writeJsonSnapshotAtomic(this.persistFile!, state);
   }
 
   submit(input: JobSubmit, now = new Date()): { job: Job; created: boolean } {

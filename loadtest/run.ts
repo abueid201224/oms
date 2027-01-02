@@ -7,9 +7,9 @@
  * Exit code 0 only if every correctness invariant and performance target in targets.json holds.
  */
 import { spawn, ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 const RATE = Number(process.env.RATE ?? 25);
@@ -49,6 +49,7 @@ async function main() {
       OMS_AUDIT_FILE: join(dir, 'audit.jsonl'),
       OMS_STATE_FILE: join(dir, 'oms-state.json'),
       OMS_JOBS_FILE: join(dir, 'jobs.json'),
+      OMS_USERS_FILE: join(dir, 'users.json'),
       NODE_ENV: 'production',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -249,6 +250,7 @@ async function main() {
     const allPass = checks.every((c2) => c2.pass);
     const out = { ...report, checks, verdict: allPass ? 'PASS' : 'FAIL' };
     const file = join(import.meta.dirname, 'results', `run-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+    mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify(out, null, 2));
     console.log(JSON.stringify(out, null, 2));
     console.log(`result file: ${file}`);

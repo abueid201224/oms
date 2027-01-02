@@ -47,8 +47,17 @@ function hashEntry(body: Omit<AuditEntry, 'hash'>): string {
 export class AuditLog {
   private entries: AuditEntry[] = [];
 
-  constructor(private readonly file?: string, private readonly now: () => Date = () => new Date()) {
-    if (file && existsSync(file)) {
+  constructor(
+    private readonly file?: string,
+    private readonly now: () => Date = () => new Date(),
+    /** Receives each new entry after it is stored in memory and, when set, in the file. Used to mirror to the database. */
+    private readonly onAppend?: (entry: AuditEntry) => void,
+    /** Database mode: the chain restored from the database. Takes precedence over the file. */
+    seed?: AuditEntry[]
+  ) {
+    if (seed) {
+      this.entries = [...seed];
+    } else if (file && existsSync(file)) {
       const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l.trim().length > 0);
       this.entries = lines.map((l) => JSON.parse(l) as AuditEntry);
     } else if (file) {
@@ -68,6 +77,7 @@ export class AuditLog {
     const entry: AuditEntry = { ...body, hash: hashEntry(body) };
     this.entries.push(entry);
     if (this.file) appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
+    this.onAppend?.(entry);
     return entry;
   }
 

@@ -5,10 +5,15 @@ import path from 'node:path';
 import process from 'node:process';
 import { createHandler } from './server/app';
 import { AuditLog } from './server/audit';
-import { AuthService } from './server/auth';
+import { AuthService, type User } from './server/auth';
+import { loadAuditEntries, loadReportDataset } from './server/db/reads';
+import { createPool, migrate, OmsRepository, type StateSnapshot } from './server/db/repository';
+import { DbWriter, jobsToPersisted } from './server/db/writer';
 import { loadErpAdapterConfig } from './server/integrations/erpAdapter';
 import { loadMyFatoorahConfig } from './server/integrations/myfatoorahAdapter';
-import { OmsStore } from './server/store';
+import type { Job } from './server/jobs';
+import { readJsonSnapshot, writeJsonSnapshotAtomic } from './server/persistence';
+import { OmsStore, type PersistedStoreState } from './server/store';
 import { createInitialErpOutbox, createInitialOrders, generate1000Skus } from './src/data/catalogSeeder';
 
 const MIME_TYPES: Record<string, string> = {
@@ -31,10 +36,35 @@ async function startServer() {
   const auditFile = process.env.OMS_AUDIT_FILE ?? './data/audit.jsonl';
   const stateFile = process.env.OMS_STATE_FILE ?? './data/oms-state.json';
   const jobsFile = process.env.OMS_JOBS_FILE ?? './data/jobs.json';
+  const usersFile = process.env.OMS_USERS_FILE ?? './data/users.json';
   const adminUser = process.env.OMS_ADMIN_USER ?? 'admin';
   const production = process.env.NODE_ENV === 'production';
+  const databaseUrl = process.env.DATABASE_URL;
 
   const auth = new AuthService();
+  const pool = databaseUrl
+    ? createPool({ url: databaseUrl, caPem: process.env.DATABASE_SSL_CA || undefined })
+    : undefined;
+  const repo = pool ? new OmsRepository(pool) : undefined;
+  let writer: DbWriter | undefined;
+  let savedState: StateSnapshot | null = null;
+  let savedJobs: Job[] = [];
+  let auditSeed: Awaited<ReturnType<typeof loadAuditEntries>> | undefined;
+
+  if (pool && repo) {
+    const applied = await migrate(pool);
+    console.log(`[db] migrations applied now: ${applied.length ? applied.join(', ') : 'none (schema up to date)'}`);
+    const users = await repo.loadUsers();
+    if (users.length > 0) auth.importUsers(users);
+    savedState = await repo.loadSnapshot();
+    savedJobs = (await repo.loadJobs()) as Job[];
+    auditSeed = await loadAuditEntries(pool);
+    writer = new DbWriter(repo);
+  } else {
+    const savedUsers = readJsonSnapshot<User[]>(usersFile);
+    if (savedUsers) auth.importUsers(savedUsers);
+  }
+
   let adminPassword = process.env.OMS_ADMIN_PASSWORD;
   if (!adminPassword) {
     if (production) {
@@ -44,24 +74,38 @@ async function startServer() {
     adminPassword = randomBytes(12).toString('base64url');
     console.log(`[dev] Generated admin password for "${adminUser}" (shown once): ${adminPassword}`);
   }
-  auth.addUser(adminUser, adminPassword, 'admin');
+  auth.ensureAdmin(adminUser, adminPassword);
+  writer?.setUsers(auth.exportUsers());
 
-  const audit = new AuditLog(auditFile);
+  const audit = new AuditLog(auditFile, undefined, writer ? (e) => writer!.auditAppended(e) : undefined, auditSeed);
   const seedSkus = generate1000Skus();
   const seedOrders = createInitialOrders(seedSkus);
   const store = new OmsStore({
     skus: seedSkus,
     orders: seedOrders,
     outbox: createInitialErpOutbox(seedOrders),
-    persistFile: stateFile,
+    persistFile: writer ? undefined : stateFile,
+    initialState: (savedState as unknown as PersistedStoreState | null) ?? undefined,
+    persistHook: writer ? (state) => writer!.stateChanged(state as unknown as StateSnapshot) : undefined,
   });
+  writer?.setJobs(savedJobs);
+
   const { handle } = createHandler({
     store,
     auth,
     audit,
     secureCookie: production,
     trustProxy: true,
-    jobsFile,
+    jobsFile: writer ? undefined : jobsFile,
+    jobsPersist: writer
+      ? { initial: jobsToPersisted(savedJobs), hook: (state) => writer!.setJobs(state.jobs) }
+      : undefined,
+    loadReportDataset: pool
+      ? async () => {
+          await writer!.flush();
+          return loadReportDataset(pool, store.toPersistedState().skus);
+        }
+      : undefined,
     erpAdapterConfig: loadErpAdapterConfig(),
     myfatoorahConfig: loadMyFatoorahConfig(),
   });
@@ -79,9 +123,19 @@ async function startServer() {
 
   const distDir = path.resolve(process.cwd(), 'dist');
 
-  createServer((req, res) => {
+  const httpServer = createServer((req, res) => {
     const urlPath = (req.url ?? '/').split('?')[0];
     if (urlPath.startsWith('/api/')) {
+      res.on('finish', () => {
+        if (req.method !== 'GET' && res.statusCode < 400) {
+          try {
+            if (writer) writer.setUsers(auth.exportUsers());
+            else writeJsonSnapshotAtomic(usersFile, auth.exportUsers(), 0o600);
+          } catch (err) {
+            console.error('[persist] users save failed:', (err as Error).message);
+          }
+        }
+      });
       void handle(req, res).catch((err) => {
         console.error('[api] unhandled error:', err);
         if (!res.headersSent) {
@@ -125,9 +179,28 @@ async function startServer() {
       'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
     });
     res.end(readFileSync(fileToServe));
-  }).listen(port, '0.0.0.0', () => {
-    console.log(`OMS & Storefront server listening on http://0.0.0.0:${port}`);
   });
+
+  httpServer.listen(port, '0.0.0.0', () => {
+    console.log(
+      `OMS & Storefront server listening on http://0.0.0.0:${port} (storage: ${pool ? 'postgres' : 'files'})`
+    );
+  });
+
+  const shutdown = async () => {
+    httpServer.close();
+    try {
+      await writer?.flush();
+      await pool?.end();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
 }
 
-void startServer();
+void startServer().catch((err) => {
+  console.error('[fatal]', (err as Error).message);
+  process.exit(1);
+});

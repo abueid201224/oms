@@ -5,10 +5,12 @@ export type AdminTabId =
   | 'customers'
   | 'inventory'
   | 'reports'
+  | 'report-center'
   | 'integrations'
   | 'sandbox'
   | 'audit'
-  | 'grid';
+  | 'grid'
+  | 'users';
 
 export type WorkspaceMode = 'admin' | 'storefront';
 
