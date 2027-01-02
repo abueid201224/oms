@@ -35,13 +35,19 @@ test('migrate applies the schema once and is idempotent', opts, async () => {
   const pool = createPool({ url: url! });
   try {
     await resetDatabase(pool);
-    assert.deepEqual(await migrate(pool), ['001_init']);
+    assert.deepEqual(await migrate(pool), ['001_init', '002_enable_rls']);
     assert.deepEqual(await migrate(pool), []);
     const tables = await pool.query(`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`);
     const names = tables.rows.map((r) => r.table_name);
     for (const t of ['oms_snapshot', 'orders', 'order_items', 'shortages', 'erp_outbox', 'audit_events', 'app_users', 'jobs']) {
       assert.ok(names.includes(t), `missing table ${t}`);
     }
+    const rls = await pool.query(
+      `SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT relrowsecurity
+         AND relname = ANY($1::text[])`,
+      [['oms_snapshot', 'orders', 'order_items', 'shortages', 'erp_outbox', 'audit_events', 'app_users', 'jobs']]
+    );
+    assert.deepEqual(rls.rows, [], 'every OMS table must have row level security enabled');
   } finally {
     await pool.end();
   }
