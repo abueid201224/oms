@@ -5,6 +5,9 @@ import { can, isRole, Permission, Role } from './rbac';
 import { OmsStore, SHORTAGE_REASONS } from './store';
 import { JobKind, JobQueue, summarize } from './jobs';
 import { CARRIERS } from './gates';
+import { roleCatalog, roleProfile } from './roles';
+import { paymentsStatus } from './payments';
+import type { ErpDeliveryConfig, FetchLike } from './erpDispatcher';
 
 /** Same as the order grid page size in the plan. */
 const MAX_JOB_ORDERS = 300;
@@ -16,6 +19,10 @@ export interface AppDeps {
   auth: AuthService;
   audit: AuditLog;
   secureCookie?: boolean;
+  /** When set with a webhook URL, ERP retries are delivered live. Without it they stay simulated. */
+  erp?: ErpDeliveryConfig;
+  fetchImpl?: FetchLike;
+  payments?: { apiBase?: string; apiKey?: string; webhookSecret?: string };
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -136,6 +143,11 @@ export function createHandler(deps: AppDeps) {
     }
 
     try {
+      // ---- health (no secrets, no state) ----
+      if (method === 'GET' && path === '/api/health') {
+        return send(res, 200, { ok: true });
+      }
+
       // ---- auth ----
       if (method === 'POST' && path === '/api/auth/login') {
         const body = (await readBody(req)) as { username?: unknown; password?: unknown };
@@ -217,7 +229,7 @@ export function createHandler(deps: AppDeps) {
         const user = authenticate(req, res);
         if (!user) return;
         if (!authorize(user, 'erp:retry', 'erp.retry', 'outbox', req, res)) return;
-        const result = store.retryErp();
+        const result = deps.erp ? await store.deliverErp(deps.erp, deps.fetchImpl) : store.retryErp();
         audit.append({
           actor: user.username, role: user.role, action: 'erp.retry', target: 'outbox',
           outcome: 'ok', ip: ipOf(req), detail: { recovered: result.recoveredCount, stillFailed: result.stillFailed },
@@ -405,7 +417,10 @@ export function createHandler(deps: AppDeps) {
             actor: user.username, role: user.role, action: 'users.create', target: created.id,
             outcome: 'ok', ip: ipOf(req), detail: { role: created.role },
           });
-          return send(res, 201, { user: { id: created.id, username: created.username, role: created.role, active: true } });
+          return send(res, 201, {
+            user: { id: created.id, username: created.username, role: created.role, active: true },
+            profile: roleProfile(created.role),
+          });
         } catch (err) {
           const code = (err as Error).message;
           audit.append({
@@ -416,6 +431,65 @@ export function createHandler(deps: AppDeps) {
         }
       }
 
+      // ---- roles and integration status (admin) ----
+      if (method === 'GET' && path === '/api/roles') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'users:manage', 'roles.list', 'roles', req, res)) return;
+        return send(res, 200, { roles: roleCatalog() });
+      }
+
+      if (method === 'GET' && path === '/api/integrations/status') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'users:manage', 'integrations.status', 'integrations', req, res)) return;
+        return send(res, 200, {
+          erp: { mode: deps.erp?.webhookUrl ? 'live' : 'simulated', timeoutMs: deps.erp?.timeoutMs ?? null },
+          payments: paymentsStatus(deps.payments ?? {}),
+        });
+      }
+
+      // ---- change a user's role or active state (admin) ----
+      const userMatch = path.match(/^\/api\/users\/([^/]+)$/);
+      if (method === 'PATCH' && userMatch) {
+        const actor = authenticate(req, res);
+        if (!actor) return;
+        const target = decodeURIComponent(userMatch[1]);
+        if (!authorize(actor, 'users:manage', 'users.update', target, req, res)) return;
+        const current = auth.getUser(target);
+        if (!current) return send(res, 404, { error: 'user_not_found' });
+
+        const body = (await readBody(req)) as { role?: unknown; active?: unknown };
+        const hasRole = body.role !== undefined;
+        const hasActive = body.active !== undefined;
+        if (!hasRole && !hasActive) return send(res, 400, { error: 'invalid_body' });
+        if (hasRole && !isRole(body.role)) return send(res, 400, { error: 'invalid_role' });
+        if (hasActive && typeof body.active !== 'boolean') return send(res, 400, { error: 'invalid_body' });
+
+        const nextRole = hasRole ? (body.role as Role) : current.role;
+        const nextActive = hasActive ? (body.active as boolean) : current.active;
+        const losesAdmin = current.role === 'admin' && current.active && (nextRole !== 'admin' || !nextActive);
+
+        // Guards: an admin cannot lock themselves out, and the last active admin cannot be removed.
+        if (target === actor.username && (nextRole !== actor.role || !nextActive)) {
+          return send(res, 409, { error: 'self_lock', message: 'لا يمكن تغيير دور حسابك أو تعطيله بنفسك.' });
+        }
+        if (losesAdmin && auth.activeAdminCount() <= 1) {
+          return send(res, 409, { error: 'last_admin', message: 'لا يمكن إزالة آخر مدير نشط.' });
+        }
+
+        const before = { role: current.role, active: current.active };
+        if (hasRole) auth.setRole(target, nextRole);
+        if (hasActive) auth.setActive(target, nextActive);
+        audit.append({
+          actor: actor.username, role: actor.role, action: 'users.update', target: current.id,
+          outcome: 'ok', ip: ipOf(req), detail: { beforeRole: before.role, beforeActive: before.active, afterRole: nextRole, afterActive: nextActive },
+        });
+        const updated = auth.getUser(target)!;
+        const { passwordHash: _omit, ...publicUser } = updated;
+        return send(res, 200, { user: publicUser, profile: roleProfile(updated.role) });
+      }
+
       return send(res, 404, { error: 'not_found' });
     } catch (err) {
       const e = err as Error & { status?: number };
@@ -424,5 +498,5 @@ export function createHandler(deps: AppDeps) {
     }
   };
 
-  return { handle, SHORTAGE_REASONS };
+  return { handle, SHORTAGE_REASONS, jobs };
 }

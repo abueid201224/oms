@@ -14,6 +14,7 @@ import {
   ClipboardList,
   LogOut,
   ShieldCheck,
+  UserCog,
   Workflow,
   X,
 } from 'lucide-react';
@@ -27,6 +28,7 @@ import {
 import { api, ROLE_LABELS, SessionUser } from './api/client';
 import { LoginPage } from './pages/LoginPage';
 import { AuditPage } from './pages/AuditPage';
+import { UsersPage } from './pages/UsersPage';
 import { OrdersGridPage } from './pages/OrdersGridPage';
 import { can, Permission } from '../server/rbac';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
@@ -66,6 +68,7 @@ const ADMIN_NAV: { id: AdminTabId; label: string; subtitle: string; icon: typeof
   { id: 'integrations', label: 'إدارة التكامل (ERP)', subtitle: 'Oracle / SAP / Odoo Outbox', icon: Workflow },
   { id: 'sandbox', label: 'بيئة الاختبار (QA Sandbox)', subtitle: 'المحاكاة واختبارات الضغط', icon: FlaskConical },
   { id: 'grid', label: 'شاشة الطلبات (Orders Grid)', subtitle: 'الشحن والطباعة والإلغاء الجماعي', icon: ClipboardList },
+  { id: 'users', label: 'المستخدمون والصلاحيات', subtitle: 'إنشاء الحسابات وربط الأدوار', icon: UserCog },
   { id: 'audit', label: 'سجل التدقيق', subtitle: 'الأحداث والرفض وسلامة السلسلة', icon: ShieldCheck },
 ];
 
@@ -81,6 +84,7 @@ const TAB_PERMISSION: Record<AdminTabId, Permission> = {
   sandbox: 'users:manage',
   audit: 'audit:read',
   grid: 'orders:view',
+  users: 'users:manage',
 };
 
 function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void }) {
@@ -491,6 +495,7 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
               {activeTab === 'grid' && (
                 <OrdersGridPage role={user.role} onChanged={refreshState} onUnauthorized={onLogout} />
               )}
+              {activeTab === 'users' && <UsersPage currentUsername={user.username} />}
               {activeTab === 'audit' && <AuditPage />}
             </>
           )}

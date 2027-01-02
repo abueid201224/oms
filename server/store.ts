@@ -19,6 +19,7 @@ import {
 import { checkGates, firstBlocking, GateContext, GatedAction } from './gates';
 import { retryErpQueue } from '../src/services/erp/erpMiddleware';
 import type { JobResult } from './jobs';
+import { deliverPending, ErpDeliveryConfig, FetchLike } from './erpDispatcher';
 
 export const SHORTAGE_REASONS = ['damaged', 'unavailable', 'description_mismatch', 'pricing_issue'] as const;
 export type ShortageReason = (typeof SHORTAGE_REASONS)[number];
@@ -101,6 +102,9 @@ export class OmsStore {
   }
 
   placeOrder(input: OrderInput, now = new Date()): StoreResult<StoreOrder> {
+    if (!Array.isArray(input.cart) || input.cart.length === 0) {
+      return { ok: false, code: 'empty_cart', message: 'السلة فارغة: أضف صنفاً واحداً على الأقل.' };
+    }
     if (!input.customerName?.trim() || !input.phone?.trim() || !input.city?.trim()) {
       return { ok: false, code: 'invalid_customer', message: 'اسم العميل والجوال والمدينة مطلوبة.' };
     }
@@ -282,6 +286,46 @@ export class OmsStore {
   ordersPage(offset: number, limit: number): { total: number; orders: StoreOrder[] } {
     const newestFirst = this.orders.reverse();
     return { total: newestFirst.length, orders: newestFirst.slice(offset, offset + limit) };
+  }
+
+  /** Everything that must survive a restart. Jobs and users are saved by their own files. */
+  exportState() {
+    return {
+      version: 1,
+      skus: this.skus,
+      orders: Array.from(this.orderMap.values()),
+      outbox: this.outboxList,
+      shortages: this.shortages,
+      notifications: this.notifications,
+      erpSystem: this.erpSystem,
+      erpOffline: this.erpOffline,
+      seq: this.seq,
+    };
+  }
+
+  importState(state: unknown): void {
+    const s = state as Record<string, unknown>;
+    const arrays = ['skus', 'orders', 'outbox', 'shortages', 'notifications'] as const;
+    if (!s || s.version !== 1 || arrays.some((k) => !Array.isArray(s[k]))) throw new Error('invalid_state_file');
+    this.skus = s.skus as SimpleSku[];
+    this.orderMap = new Map((s.orders as StoreOrder[]).map((o) => [o.id, o]));
+    this.outboxList = s.outbox as ErpOutboxEvent[];
+    this.shortages = s.shortages as Shortage[];
+    this.notifications = s.notifications as QueuedNotification[];
+    this.erpSystem = (s.erpSystem as ErpSystem) ?? this.erpSystem;
+    this.erpOffline = s.erpOffline === true;
+    this.seq = typeof s.seq === 'number' ? s.seq : 0;
+  }
+
+  /** Sends pending events to the ERP webhook when one is configured; otherwise behaves like retryErp(). */
+  async deliverErp(
+    cfg: ErpDeliveryConfig,
+    fetchImpl?: FetchLike
+  ): Promise<{ mode: 'live' | 'simulated'; recoveredCount: number; stillFailed: number }> {
+    const outcome = await deliverPending(this.outboxList, cfg, fetchImpl);
+    if (outcome.mode === 'simulated') return { mode: 'simulated', ...this.retryErp() };
+    this.outboxList = outcome.events;
+    return { mode: 'live', recoveredCount: outcome.delivered, stillFailed: outcome.failed };
   }
 
   snapshot() {
