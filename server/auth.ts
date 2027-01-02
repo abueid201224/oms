@@ -122,6 +122,58 @@ export class AuthService {
     return session.user.active ? session.user : null;
   }
 
+  getUser(username: string): User | undefined {
+    return this.users.get(username);
+  }
+
+  activeAdminCount(): number {
+    return [...this.users.values()].filter((u) => u.role === 'admin' && u.active).length;
+  }
+
+  setRole(username: string, role: Role): void {
+    const user = this.users.get(username);
+    if (!user) throw new Error('user_not_found');
+    user.role = role;
+    for (const s of this.sessions.values()) if (s.user.username === username) s.user.role = role;
+  }
+
+  /** Disabling ends sessions at once; enabling restores login only, not old sessions. */
+  setActive(username: string, active: boolean): void {
+    const user = this.users.get(username);
+    if (!user) throw new Error('user_not_found');
+    if (active) user.active = true;
+    else this.deactivate(username);
+  }
+
+  /**
+   * Bootstrap account from configuration. The password in configuration is authoritative on every start,
+   * so a lost admin password is recovered by changing the setting and restarting.
+   */
+  ensureAdmin(username: string, password: string): void {
+    const existing = this.users.get(username);
+    if (existing) {
+      existing.passwordHash = hashPassword(password);
+      existing.role = 'admin';
+      existing.active = true;
+      return;
+    }
+    this.addUser(username, password, 'admin');
+  }
+
+  /** Users without sessions. Password hashes are included, so the output must be stored with restricted permissions. */
+  exportUsers(): User[] {
+    return [...this.users.values()].map((u) => ({ ...u }));
+  }
+
+  importUsers(list: unknown): void {
+    if (!Array.isArray(list)) throw new Error('invalid_users_file');
+    this.users.clear();
+    for (const raw of list as User[]) {
+      if (!raw || typeof raw.username !== 'string' || typeof raw.passwordHash !== 'string') throw new Error('invalid_users_file');
+      this.users.set(raw.username, { ...raw, active: raw.active !== false });
+    }
+  }
+
   logout(token: string | undefined): void {
     if (token) this.sessions.delete(sha256(token));
   }
