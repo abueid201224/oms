@@ -31,6 +31,8 @@ export class DbWriter {
   private timer?: ReturnType<typeof setTimeout>;
   private saves: Promise<void> = Promise.resolve();
   private audits: Promise<void> = Promise.resolve();
+  /** The error of the most recent failed save or audit write. Cleared by the next successful one. */
+  private failure?: unknown;
   private readonly delayMs: number;
   private readonly onError: (err: unknown) => void;
 
@@ -55,10 +57,20 @@ export class DbWriter {
   }
 
   auditAppended(entry: AuditEntry): void {
-    this.audits = this.audits.then(() => this.repo.appendAudit(entry)).catch(this.onError);
+    this.audits = this.audits.then(async () => {
+      try {
+        await this.repo.appendAudit(entry);
+      } catch (err) {
+        this.failure = err;
+        this.onError(err);
+      }
+    });
   }
 
-  /** Saves any pending change now and waits until every queued save and audit row has landed. */
+  /**
+   * Saves any pending change now and waits until every queued save and audit row has landed.
+   * Rejects if a write failed, so a caller never reports success for a change that was not stored.
+   */
   async flush(): Promise<void> {
     if (this.timer) {
       clearTimeout(this.timer);
@@ -67,6 +79,7 @@ export class DbWriter {
     this.enqueueSave();
     await this.saves;
     await this.audits;
+    if (this.failure !== undefined) throw this.failure;
   }
 
   private markDirty(): void {
@@ -85,9 +98,16 @@ export class DbWriter {
     const state = structuredClone(this.state);
     const users = structuredClone(this.users);
     const jobs = structuredClone(this.jobs);
-    this.saves = this.saves.then(() => this.repo.saveState(state, users, jobs)).catch((err) => {
-      this.dirty = true;
-      this.onError(err);
+    this.saves = this.saves.then(async () => {
+      try {
+        await this.repo.saveState(state, users, jobs);
+        this.failure = undefined;
+      } catch (err) {
+        // Keep the change pending so the next flush retries it.
+        this.dirty = true;
+        this.failure = err;
+        this.onError(err);
+      }
     });
   }
 }

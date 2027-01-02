@@ -28,12 +28,16 @@ export interface DbConfig {
 const MIGRATION_LOCK_ID = 424242;
 
 export function createPool(cfg: DbConfig): Pool {
-  return new Pool({
+  const pool = new Pool({
     connectionString: cfg.url,
     ssl: cfg.caPem ? { ca: cfg.caPem, rejectUnauthorized: true } : undefined,
     max: 5,
     idleTimeoutMillis: 30_000,
   });
+  // An idle connection can fail when the database restarts. Without a listener Node would exit the process.
+  // The failed connection is dropped and the next request opens a new one.
+  pool.on('error', (err) => console.error('[db] idle connection error:', err.message));
+  return pool;
 }
 
 /** Applies every migration file in order, once each. A lock stops two instances from migrating at the same time. */
