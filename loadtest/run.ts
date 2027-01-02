@@ -3,7 +3,7 @@
  * Requests arrive at a fixed rate regardless of response time, so slow responses show up as latency and
  * queueing instead of being hidden by fewer requests.
  *
- * Env: RATE (orders/s, default 25), DURATION_S (default 60), MAX_INFLIGHT (default 300), PORT (default 3900).
+ * Env: RATE (orders/s, default 25), DURATION_S (default 60), MAX_INFLIGHT (default 300), LOADTEST_PORT (default 3900).
  * Exit code 0 only if every correctness invariant and performance target in targets.json holds.
  */
 import { spawn, ChildProcess } from 'node:child_process';
@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto';
 const RATE = Number(process.env.RATE ?? 25);
 const DURATION_S = Number(process.env.DURATION_S ?? 60);
 const MAX_INFLIGHT = Number(process.env.MAX_INFLIGHT ?? 300);
-const PORT = Number(process.env.PORT ?? 3900);
+const PORT = Number(process.env.LOADTEST_PORT ?? 3900);
 const BASE = `http://127.0.0.1:${PORT}`;
 const PW = randomBytes(12).toString('base64url') + 'Aa1';
 const targets = JSON.parse(readFileSync(join(import.meta.dirname, 'targets.json'), 'utf8'));
@@ -47,6 +47,8 @@ async function main() {
       PORT: String(PORT),
       OMS_ADMIN_PASSWORD: PW,
       OMS_AUDIT_FILE: join(dir, 'audit.jsonl'),
+      OMS_STATE_FILE: join(dir, 'oms-state.json'),
+      OMS_JOBS_FILE: join(dir, 'jobs.json'),
       NODE_ENV: 'production',
     },
     stdio: ['ignore', 'pipe', 'pipe'],

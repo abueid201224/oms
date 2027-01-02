@@ -1,7 +1,8 @@
-import { BarChart3, Download } from 'lucide-react';
+import { BarChart3, Download, FileDown } from 'lucide-react';
 import { COLOR_OPTIONS } from '../data/catalogSeeder';
 import { MonthlySalesPoint, SimpleSku } from '../types/catalog';
 import { downloadCsvFile, downloadJsonFile } from '../utils/exportCsvJson';
+import { downloadPdfReport } from '../utils/exportPdf';
 
 interface ReportsPageProps {
   skus: SimpleSku[];
@@ -87,6 +88,28 @@ export function ReportsPage({ skus, monthlySales }: ReportsPageProps) {
           >
             <Download className="w-3.5 h-3.5" />
             <span>تصدير JSON</span>
+          </button>
+          <button
+            type="button"
+            data-testid="reports-export-pdf"
+            onClick={() =>
+              downloadPdfReport('magento-oms-analytics.pdf', {
+                title: 'التقرير السنوي والموسمي — مِدار OMS',
+                subtitle: `إجمالي المبيعات المحاكاة: ${totalRevenue.toLocaleString()} ر.س · الطلبات: ${totalOrders.toLocaleString()}`,
+                headers: ['الشهر', 'الموسم', 'الطلبات', 'الإيرادات', 'ملابس/أحذية'],
+                rows: monthlySales.map((m) => [
+                  m.month,
+                  m.seasonTag,
+                  m.ordersCount,
+                  `${m.revenueSar.toLocaleString()} ر.س`,
+                  `${m.apparelSharePct}% / ${m.footwearSharePct}%`,
+                ]),
+              })
+            }
+            className="px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 flex items-center gap-1.5 cursor-pointer"
+          >
+            <FileDown className="w-3.5 h-3.5" />
+            <span>تصدير PDF</span>
           </button>
         </div>
       </section>

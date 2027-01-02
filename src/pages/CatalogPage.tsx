@@ -1,15 +1,16 @@
 import { useMemo, useState } from 'react';
-import { ArrowUpDown, CheckCircle2, Download, Layers, Search } from 'lucide-react';
+import { ArrowUpDown, CheckCircle2, Download, FileDown, Layers, Search } from 'lucide-react';
 import { COLOR_OPTIONS, CONFIGURABLE_MODELS } from '../data/catalogSeeder';
 import { AgeGroupType, ColorCode, GenderType, SimpleSku, WarehouseCode } from '../types/catalog';
 import { downloadCsvFile, downloadJsonFile } from '../utils/exportCsvJson';
+import { downloadPdfReport } from '../utils/exportPdf';
 
 interface CatalogPageProps {
   skus: SimpleSku[];
   onBulkUpdateSkus: (
     skuIds: string[],
     patch: { priceDeltaPct?: number; newPriceSar?: number; addStock?: number; warehouse?: WarehouseCode }
-  ) => void;
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 export function CatalogPage({ skus, onBulkUpdateSkus }: CatalogPageProps) {
@@ -28,7 +29,7 @@ export function CatalogPage({ skus, onBulkUpdateSkus }: CatalogPageProps) {
   const [bulkPriceSar, setBulkPriceSar] = useState('');
   const [bulkAddStock, setBulkAddStock] = useState('10');
   const [bulkWarehouse, setBulkWarehouse] = useState<WarehouseCode>('RUH');
-  const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
+  const [bulkFeedback, setBulkFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
   const uniqueSizes = useMemo(() => {
     const set = new Set(skus.map((s) => s.size));
@@ -90,21 +91,21 @@ export function CatalogPage({ skus, onBulkUpdateSkus }: CatalogPageProps) {
     }
   };
 
-  const handleApplyBulk = () => {
+  const handleApplyBulk = async () => {
     const targets = selectedSkus.length > 0 ? selectedSkus : filteredSkus.map((s) => s.sku);
     if (targets.length === 0) return;
 
     const newPrice = bulkPriceSar.trim() ? Number(bulkPriceSar) : undefined;
     const addQty = bulkAddStock.trim() ? Number(bulkAddStock) : undefined;
 
-    onBulkUpdateSkus(targets, {
+    const res = await onBulkUpdateSkus(targets, {
       newPriceSar: newPrice && newPrice > 0 ? newPrice : undefined,
-      addStock: addQty && !Number.isNaN(addQty) ? addQty : undefined,
+      addStock: addQty !== undefined && !Number.isNaN(addQty) ? addQty : undefined,
       warehouse: bulkWarehouse,
     });
 
-    setBulkFeedback(`تم تطبيق التعديل الجماعي على ${targets.length} صنف فرعي (SKU) بنجاح.`);
-    setBulkPriceSar('');
+    setBulkFeedback(res);
+    if (res.ok) setBulkPriceSar('');
   };
 
   const handleExportCsv = () => {
@@ -157,6 +158,29 @@ export function CatalogPage({ skus, onBulkUpdateSkus }: CatalogPageProps) {
             >
               <Download className="w-3.5 h-3.5" />
               <span>تصدير JSON</span>
+            </button>
+            <button
+              type="button"
+              data-testid="catalog-export-pdf"
+              onClick={() =>
+                downloadPdfReport('magento-oms-catalog.pdf', {
+                  title: 'تقرير كتالوج الأصناف — مِدار OMS',
+                  subtitle: `إجمالي الأصناف المصفاة: ${filteredSkus.length}`,
+                  headers: ['SKU', 'الموديل', 'اللون', 'المقاس', 'السعر', 'RUH/JED/DMM'],
+                  rows: filteredSkus.slice(0, 60).map((s) => [
+                    s.sku,
+                    s.modelName,
+                    s.colorName,
+                    s.size,
+                    `${s.priceSar} ر.س`,
+                    `${s.stock.RUH}/${s.stock.JED}/${s.stock.DMM}`,
+                  ]),
+                })
+              }
+              className="px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 flex items-center gap-1.5 cursor-pointer"
+            >
+              <FileDown className="w-3.5 h-3.5" />
+              <span>تصدير PDF</span>
             </button>
           </div>
         </div>
@@ -304,9 +328,15 @@ export function CatalogPage({ skus, onBulkUpdateSkus }: CatalogPageProps) {
         </div>
 
         {bulkFeedback && (
-          <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-            <span>{bulkFeedback}</span>
+          <div
+            className={`p-2.5 rounded-lg border text-xs flex items-center gap-2 ${
+              bulkFeedback.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border-rose-200 text-rose-900'
+            }`}
+          >
+            <CheckCircle2 className={`w-4 h-4 shrink-0 ${bulkFeedback.ok ? 'text-emerald-700' : 'text-rose-700'}`} />
+            <span>{bulkFeedback.message}</span>
           </div>
         )}
 

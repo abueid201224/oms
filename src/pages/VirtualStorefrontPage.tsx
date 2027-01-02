@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CheckCircle2, ShoppingBag, ShoppingCart, Trash2 } from 'lucide-react';
+import { CheckCircle2, Layers, ShoppingBag, ShoppingCart, Trash2 } from 'lucide-react';
 import { COLOR_OPTIONS, CONFIGURABLE_MODELS } from '../data/catalogSeeder';
 import {
   AgeGroupType,
@@ -7,11 +7,13 @@ import {
   ColorCode,
   GenderType,
   PaymentMethod,
+  ProductBundle,
   SimpleSku,
 } from '../types/catalog';
 
 interface VirtualStorefrontPageProps {
   skus: SimpleSku[];
+  bundles?: ProductBundle[];
   onPlaceOrder: (payload: {
     customerName: string;
     phone: string;
@@ -21,7 +23,7 @@ interface VirtualStorefrontPageProps {
   }) => Promise<{ ok: boolean; message: string; orderId?: string }>;
 }
 
-export function VirtualStorefrontPage({ skus, onPlaceOrder }: VirtualStorefrontPageProps) {
+export function VirtualStorefrontPage({ skus, bundles = [], onPlaceOrder }: VirtualStorefrontPageProps) {
   const [genderFilter, setGenderFilter] = useState<'all' | GenderType>('all');
   const [ageFilter, setAgeFilter] = useState<'all' | AgeGroupType>('all');
   const [colorFilter, setColorFilter] = useState<'all' | ColorCode>('all');
@@ -88,14 +90,57 @@ export function VirtualStorefrontPage({ skus, onPlaceOrder }: VirtualStorefrontP
     setCheckoutFeedback(null);
   };
 
+  const bundleAvailableQty = (bundle: ProductBundle): number => {
+    if (!bundle.active || bundle.components.length === 0) return 0;
+    return Math.min(
+      ...bundle.components.map((c) => {
+        const s = skus.find((x) => x.sku === c.sku);
+        if (!s || c.qty <= 0) return 0;
+        const tot = s.stock.RUH + s.stock.JED + s.stock.DMM;
+        return Math.floor(tot / c.qty);
+      })
+    );
+  };
+
+  const handleAddBundleToCart = (bundle: ProductBundle) => {
+    const avail = bundleAvailableQty(bundle);
+    if (avail <= 0) return;
+    setCart((prev) => {
+      const existing = prev.find((c) => c.sku === bundle.bundleSku);
+      if (existing) {
+        if (existing.qty >= avail) return prev;
+        return prev.map((c) => (c.sku === bundle.bundleSku ? { ...c, qty: c.qty + 1 } : c));
+      }
+      return [...prev, { sku: bundle.bundleSku, qty: 1 }];
+    });
+    setCheckoutFeedback(null);
+  };
+
   const cartDetails = cart
     .map((item) => {
+      const bundleObj = bundles.find((b) => b.bundleSku === item.sku);
+      if (bundleObj) {
+        return {
+          sku: item.sku,
+          qty: item.qty,
+          label: bundleObj.nameAr,
+          sublabel: `حزمة (${bundleObj.components.map((c) => `${c.sku}×${c.qty}`).join(' + ')})`,
+          unitPriceSar: bundleObj.bundlePriceSar,
+        };
+      }
       const skuObj = skus.find((s) => s.sku === item.sku);
-      return skuObj ? { ...item, skuObj } : null;
+      if (!skuObj) return null;
+      return {
+        sku: item.sku,
+        qty: item.qty,
+        label: skuObj.modelName,
+        sublabel: `${skuObj.colorName} · ${skuObj.size}`,
+        unitPriceSar: skuObj.priceSar,
+      };
     })
-    .filter((x): x is { sku: string; qty: number; skuObj: SimpleSku } => x !== null);
+    .filter((x): x is { sku: string; qty: number; label: string; sublabel: string; unitPriceSar: number } => x !== null);
 
-  const cartTotalSar = cartDetails.reduce((sum, item) => sum + item.qty * item.skuObj.priceSar, 0);
+  const cartTotalSar = cartDetails.reduce((sum, item) => sum + item.qty * item.unitPriceSar, 0);
 
   const handleCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -341,6 +386,38 @@ export function VirtualStorefrontPage({ skus, onPlaceOrder }: VirtualStorefrontP
                 إضافة إلى السلة ({activeSku?.sku})
               </span>
             </button>
+            {bundles.length > 0 && (
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <Layers className="w-3.5 h-3.5 text-teal-700" />
+                  <span>الحزم المجمّعة (Bundles — احتساب المخزون التلقائي من المكونات):</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {bundles.map((bundle) => {
+                    const avail = bundleAvailableQty(bundle);
+                    return (
+                      <div key={bundle.id} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-col justify-between gap-2 text-xs">
+                        <div>
+                          <div className="font-semibold text-slate-900">{bundle.nameAr}</div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">{bundle.description}</div>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono font-bold text-teal-800">{bundle.bundlePriceSar} ر.س</span>
+                          <button
+                            type="button"
+                            disabled={avail <= 0}
+                            onClick={() => handleAddBundleToCart(bundle)}
+                            className="px-2 py-1 rounded bg-slate-900 text-white text-[11px] font-semibold disabled:opacity-40 cursor-pointer"
+                          >
+                            إضافة ({avail})
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Cart & Regional Checkout */}
@@ -361,14 +438,14 @@ export function VirtualStorefrontPage({ skus, onPlaceOrder }: VirtualStorefrontP
                     className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between text-xs"
                   >
                     <div>
-                      <div className="font-semibold text-slate-900">{c.skuObj.modelName}</div>
+                      <div className="font-semibold text-slate-900">{c.label}</div>
                       <div className="font-mono text-[11px] text-slate-500">
-                        {c.sku} · {c.skuObj.colorName} · {c.skuObj.size} · الكمية: {c.qty}
+                        {c.sku} · {c.sublabel} · الكمية: {c.qty}
                       </div>
                     </div>
                     <div className="flex items-center gap-3">
                       <span className="font-mono tabular-nums font-bold text-slate-900">
-                        {c.qty * c.skuObj.priceSar} ر.س
+                        {c.qty * c.unitPriceSar} ر.س
                       </span>
                       <button
                         type="button"
@@ -416,7 +493,7 @@ export function VirtualStorefrontPage({ skus, onPlaceOrder }: VirtualStorefrontP
             <div className="space-y-1.5 text-xs">
               <span className="font-semibold text-slate-800 block">بوابة الدفع الإقليمية:</span>
               <div className="flex flex-wrap gap-1.5">
-                {(['مدى', 'Apple Pay', 'Tabby', 'Tamara', 'COD'] as const).map((pm) => (
+                {(['مدى', 'Apple Pay', 'Tabby', 'Tamara', 'COD', 'رصيد آجل'] as const).map((pm) => (
                   <button
                     key={pm}
                     type="button"

@@ -7,7 +7,8 @@ export type AdminTabId =
   | 'reports'
   | 'integrations'
   | 'sandbox'
-  | 'audit';
+  | 'audit'
+  | 'grid';
 
 export type WorkspaceMode = 'admin' | 'storefront';
 
@@ -16,8 +17,9 @@ export type GenderType = 'رجالي' | 'نسائي' | 'للجنسين';
 export type AgeGroupType = 'أطفال' | 'شباب' | 'بالغون';
 export type ColorCode = 'BLK' | 'WHT' | 'NVY' | 'SND';
 
-export type OrderStatus = 'Pending' | 'Processing' | 'Shipped' | 'Completed' | 'Returned';
-export type PaymentMethod = 'مدى' | 'Apple Pay' | 'Tabby' | 'Tamara' | 'COD';
+export type OrderStatus = 'Pending' | 'Processing' | 'Shipped' | 'Completed' | 'Returned' | 'Cancelled';
+export type PaymentMethod = 'مدى' | 'Apple Pay' | 'Tabby' | 'Tamara' | 'COD' | 'رصيد آجل';
+export type OrderPaymentStatus = 'Pending' | 'Paid' | 'Failed' | 'Refunded';
 export type ErpSystem = 'Oracle Fusion' | 'SAP S/4HANA' | 'Odoo 17';
 export type ErpSyncStatus = 'Synced' | 'Pending' | 'Failed';
 export type WarehouseCode = 'RUH' | 'JED' | 'DMM';
@@ -61,6 +63,27 @@ export interface SimpleSku {
   zone: string;
 }
 
+export interface AllocatedSource {
+  warehouse: WarehouseCode;
+  qty: number;
+  pickedQty: number;
+}
+
+export interface BundleComponent {
+  sku: string;
+  qty: number;
+}
+
+export interface ProductBundle {
+  id: string;
+  bundleSku: string;
+  nameAr: string;
+  description: string;
+  components: BundleComponent[];
+  bundlePriceSar: number;
+  active: boolean;
+}
+
 export interface OrderLineItem {
   sku: string;
   barcode: string;
@@ -71,6 +94,9 @@ export interface OrderLineItem {
   pickedQty: number;
   unitPriceSar: number;
   warehouse: WarehouseCode;
+  /** Exact per-warehouse reserved quantities so multi-warehouse splits restock faithfully. */
+  allocations?: AllocatedSource[];
+  bundleId?: string;
 }
 
 export interface StoreOrder {
@@ -81,12 +107,21 @@ export interface StoreOrder {
   city: string;
   status: OrderStatus;
   paymentMethod: PaymentMethod;
+  paymentStatus?: OrderPaymentStatus;
+  paymentRef?: string;
+  creditChargedSar?: number;
   totalSar: number;
   carrier: 'SMSA' | 'Aramex' | 'AJEX' | 'SPL';
   awbNumber: string;
   invoiceNumber: string;
   createdAt: string;
   items: OrderLineItem[];
+  /** Set by the shipping job, e.g. "Ajex - Ready For Delivery". */
+  shippingStatus?: string;
+  shippingCarrier?: string;
+  onHold?: boolean;
+  labelPrinted?: boolean;
+  cancelled?: { reason: string; by: string; at: string };
 }
 
 export interface CustomerProfile {
@@ -97,7 +132,23 @@ export interface CustomerProfile {
   segment: 'VIP' | 'متكررو الشراء' | 'عملاء جدد';
   totalSpentSar: number;
   ordersCount: number;
+  creditLimitSar: number;
+  creditSpentSar: number;
   lastOrderAt: string;
+}
+
+export interface PaymentTransaction {
+  id: string;
+  orderId: string;
+  gateway: 'MyFatoorah' | 'InternalCredit';
+  mode: 'live_http' | 'sandbox_gateway';
+  invoiceId: string;
+  paymentUrl?: string;
+  amountSar: number;
+  status: OrderPaymentStatus;
+  idempotencyKey: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ErpOutboxEvent {

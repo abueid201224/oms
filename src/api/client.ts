@@ -52,4 +52,36 @@ export const api = {
   scan: (orderId: string, barcode: string) =>
     request<any>('POST', `/api/orders/${encodeURIComponent(orderId)}/scan`, { barcode }),
   audit: () => request<any>('GET', '/api/audit'),
+  ordersPage: (offset: number, limit: number) =>
+    request<any>('GET', '/api/orders?offset=' + offset + '&limit=' + limit),
+  cancel: (orderId: string, body: { reason: string; userProcess: string; fromApp?: string }) =>
+    request<any>('POST', '/api/orders/' + encodeURIComponent(orderId) + '/cancel', body),
+  hold: (orderId: string, body: { userProcess: string; fromApp?: string }, unhold = false) =>
+    request<any>('POST', '/api/orders/' + encodeURIComponent(orderId) + (unhold ? '/unhold' : '/hold'), body),
+  submitJob: (kind: 'shipping' | 'labels', body: Record<string, unknown>) =>
+    request<any>('POST', '/api/jobs/' + kind, body),
+  job: (id: string) => request<any>('GET', '/api/jobs/' + encodeURIComponent(id)),
+  retryErp: () => request<any>('POST', '/api/erp/retry'),
+  setErpConfig: (payload: { erpSystem?: string; erpOffline?: boolean }) =>
+    request<any>('POST', '/api/erp/config', payload),
+  initiatePayment: (orderId: string, idempotencyKey?: string) =>
+    request<any>('POST', '/api/payments/initiate', { orderId, idempotencyKey }),
+  webhookPayment: (payload: { invoiceId?: string; orderId?: string; paymentStatus: string }) =>
+    request<any>('POST', '/api/payments/webhook', payload),
+  updateOrderStatus: (orderId: string, status: string) =>
+    request<any>('POST', `/api/orders/${encodeURIComponent(orderId)}/status`, { status }),
+  completePacking: (orderId: string) =>
+    request<any>('POST', `/api/orders/${encodeURIComponent(orderId)}/pack`, {}),
+  reassignWarehouse: (orderId: string, warehouse: string) =>
+    request<any>('POST', `/api/orders/${encodeURIComponent(orderId)}/warehouse`, { warehouse }),
+  bulkUpdateSkus: (payload: {
+    skuIds: string[];
+    newPriceSar?: number;
+    addStock?: number;
+    warehouse?: string;
+  }) => request<any>('POST', '/api/catalog/bulk', payload),
+  runAiBoundaryBenchmark: (payload: {
+    runLiveGemini: boolean;
+    model?: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' | 'gemini-helium';
+  }) => request<any>('POST', '/api/qa/ai-boundary-benchmark', payload),
 };

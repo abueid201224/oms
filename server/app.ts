@@ -3,12 +3,27 @@ import { AuditLog } from './audit';
 import { AuthService, User } from './auth';
 import { can, isRole, Permission, Role } from './rbac';
 import { OmsStore, SHORTAGE_REASONS } from './store';
+import { JobKind, JobQueue, summarize } from './jobs';
+import { CARRIERS } from './gates';
+import { ErpAdapterConfig } from './integrations/erpAdapter';
+import { MyFatoorahConfig, verifyMyFatoorahSignature } from './integrations/myfatoorahAdapter';
+import { AiProbeModel, runAiBoundaryBenchmark } from './ai/boundaryBenchmark';
+import type { ErpSystem, OrderPaymentStatus, OrderStatus, WarehouseCode } from '../src/types/catalog';
+
+/** Same as the order grid page size in the plan. */
+const MAX_JOB_ORDERS = 300;
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 export interface AppDeps {
   store: OmsStore;
   auth: AuthService;
   audit: AuditLog;
   secureCookie?: boolean;
+  trustProxy?: boolean;
+  jobsFile?: string;
+  erpAdapterConfig?: ErpAdapterConfig;
+  myfatoorahConfig?: MyFatoorahConfig;
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -19,6 +34,39 @@ const CSRF_VALUE = 'oms';
 export function createHandler(deps: AppDeps) {
   const { store, auth, audit } = deps;
 
+  const jobs = new JobQueue(
+    (job, orderId) => {
+      const ctx = { userProcess: job.userProcess, fromApp: job.fromApp };
+      return job.kind === 'shipping' ? store.shipOne(orderId, job.carrier ?? '', ctx) : store.printLabelOne(orderId, ctx);
+    },
+    (job) => {
+      const s = summarize(job);
+      audit.append({
+        actor: job.actor,
+        role: job.role,
+        action: 'job.' + job.kind,
+        target: job.id,
+        outcome: 'ok',
+        ip: 'job-runner',
+        detail: { total: job.total, ok: s.ok, skipped: s.skipped, failed: s.failed, userProcess: job.userProcess, carrier: job.carrier ?? '' },
+      });
+    },
+    25,
+    deps.jobsFile
+  );
+
+  const cookieFlags = (req: IncomingMessage): string[] => {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim();
+    const isProxyHttps = Boolean(deps.trustProxy && forwardedProto === 'https');
+    const isSecure = Boolean(deps.secureCookie || isProxyHttps);
+    return [
+      'Path=/',
+      'HttpOnly',
+      isProxyHttps ? 'SameSite=None' : 'SameSite=Strict',
+      ...(isSecure ? ['Secure'] : []),
+    ];
+  };
+
   const send = (res: ServerResponse, status: number, body: unknown) => {
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -28,7 +76,7 @@ export function createHandler(deps: AppDeps) {
     res.end(JSON.stringify(body));
   };
 
-  const readBody = (req: IncomingMessage): Promise<unknown> =>
+  const readRawBody = (req: IncomingMessage): Promise<string> =>
     new Promise((resolve, reject) => {
       let size = 0;
       const chunks: Buffer[] = [];
@@ -41,16 +89,19 @@ export function createHandler(deps: AppDeps) {
         }
         chunks.push(chunk);
       });
-      req.on('end', () => {
-        if (chunks.length === 0) return resolve({});
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-        } catch {
-          reject(Object.assign(new Error('invalid_json'), { status: 400 }));
-        }
-      });
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
       req.on('error', reject);
     });
+
+  const readBody = async (req: IncomingMessage): Promise<unknown> => {
+    const raw = await readRawBody(req);
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw Object.assign(new Error('invalid_json'), { status: 400 });
+    }
+  };
 
   const cookieToken = (req: IncomingMessage): string | undefined => {
     const header = req.headers.cookie ?? '';
@@ -103,9 +154,15 @@ export function createHandler(deps: AppDeps) {
 
     if (!path.startsWith('/api/')) return send(res, 404, { error: 'not_found' });
 
-    // Every state-changing request must carry a custom header. Browsers cannot add it cross-site without a CORS preflight,
-    // which this server does not allow. SameSite=Strict on the cookie is the second layer.
-    if (method !== 'GET' && req.headers[CSRF_HEADER] !== CSRF_VALUE) {
+    const isSignedWebhookRequest =
+      method === 'POST' &&
+      path === '/api/payments/webhook' &&
+      typeof req.headers['x-myfatoorah-signature'] === 'string' &&
+      Boolean(deps.myfatoorahConfig?.webhookSecret);
+
+    // Every state-changing request from browsers must carry a custom header. Browsers cannot add it cross-site without
+    // a CORS preflight, which this server does not allow. Signed server-to-server payment webhooks use HMAC instead.
+    if (method !== 'GET' && !isSignedWebhookRequest && req.headers[CSRF_HEADER] !== CSRF_VALUE) {
       return send(res, 403, { error: 'csrf_header_missing' });
     }
 
@@ -140,11 +197,8 @@ export function createHandler(deps: AppDeps) {
         });
         const cookie = [
           `${SESSION_COOKIE}=${encodeURIComponent(result.token)}`,
-          'Path=/',
-          'HttpOnly',
-          'SameSite=Strict',
+          ...cookieFlags(req),
           `Max-Age=${8 * 60 * 60}`,
-          ...(deps.secureCookie ? ['Secure'] : []),
         ].join('; ');
         res.setHeader('Set-Cookie', cookie);
         return send(res, 200, { user: result.user });
@@ -156,7 +210,10 @@ export function createHandler(deps: AppDeps) {
         if (user) {
           audit.append({ actor: user.username, role: user.role, action: 'auth.logout', target: 'session', outcome: 'ok', ip: ipOf(req) });
         }
-        res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
+        res.setHeader(
+          'Set-Cookie',
+          [`${SESSION_COOKIE}=`, ...cookieFlags(req), 'Max-Age=0'].join('; ')
+        );
         return send(res, 200, { ok: true });
       }
 
@@ -172,10 +229,145 @@ export function createHandler(deps: AppDeps) {
         const user = authenticate(req, res);
         if (!user) return;
         if (!authorize(user, 'orders:view', 'state.read', 'state', req, res)) return;
-        return send(res, 200, store.snapshot());
+        return send(res, 200, {
+          ...store.snapshot(),
+          integrationStatus: {
+            erpMode: deps.erpAdapterConfig?.webhookUrl ? 'live_http' : 'local_simulation',
+            paymentMode:
+              deps.myfatoorahConfig?.apiBase && deps.myfatoorahConfig?.apiKey
+                ? 'live_http'
+                : 'sandbox_gateway',
+            persistenceActive: Boolean(deps.jobsFile),
+          },
+        });
       }
 
       // ---- orders ----
+      if (method === 'GET' && path === '/api/orders') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'orders:view', 'orders.page', 'orders', req, res)) return;
+        const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset') ?? 0)) || 0);
+        const requested = Math.floor(Number(url.searchParams.get('limit') ?? MAX_JOB_ORDERS)) || MAX_JOB_ORDERS;
+        const limit = Math.min(MAX_JOB_ORDERS, Math.max(1, requested));
+        const page = store.ordersPage(offset, limit);
+        return send(res, 200, { total: page.total, offset, limit, orders: page.orders });
+      }
+
+      if (method === 'POST' && path === '/api/erp/config') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'erp:config', 'erp.config', 'outbox', req, res)) return;
+        const body = (await readBody(req)) as { erpSystem?: unknown; erpOffline?: unknown };
+        const resCfg = store.setErpConfig({
+          ...(body.erpSystem !== undefined ? { erpSystem: body.erpSystem as ErpSystem } : {}),
+          ...(body.erpOffline !== undefined ? { erpOffline: Boolean(body.erpOffline) } : {}),
+        });
+        audit.append({
+          actor: user.username,
+          role: user.role,
+          action: 'erp.config',
+          target: 'outbox',
+          outcome: resCfg.ok ? 'ok' : 'failed',
+          ip: ipOf(req),
+          detail: resCfg.ok ? resCfg.value : { code: resCfg.code },
+        });
+        if (!resCfg.ok) return send(res, 400, { error: resCfg.code, message: resCfg.message });
+        return send(res, 200, resCfg.value);
+      }
+
+      if (method === 'POST' && path === '/api/erp/retry') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'erp:retry', 'erp.retry', 'outbox', req, res)) return;
+        const result = await store.retryErpAsync(deps.erpAdapterConfig);
+        audit.append({
+          actor: user.username,
+          role: user.role,
+          action: 'erp.retry',
+          target: 'outbox',
+          outcome: 'ok',
+          ip: ipOf(req),
+          detail: { recovered: result.recoveredCount, stillFailed: result.stillFailed, mode: result.mode },
+        });
+        return send(res, 200, result);
+      }
+
+      if (method === 'POST' && path === '/api/payments/initiate') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'payments:manage', 'payment.initiate', 'payments', req, res)) return;
+        const body = (await readBody(req)) as { orderId?: unknown; idempotencyKey?: unknown };
+        const orderId = str(body.orderId).trim();
+        if (!orderId) return send(res, 400, { error: 'invalid_body', message: 'رقم الطلب مطلوب.' });
+        const idemKey = str(body.idempotencyKey).trim() || `pay_${orderId}`;
+        const result = await store.initiateOrderPayment(orderId, idemKey, deps.myfatoorahConfig);
+        audit.append({
+          actor: user.username,
+          role: user.role,
+          action: 'payment.initiate',
+          target: orderId,
+          outcome: result.ok ? 'ok' : 'failed',
+          ip: ipOf(req),
+          detail: result.ok
+            ? { invoiceId: result.value.invoiceId, mode: result.value.mode }
+            : { code: result.code },
+        });
+        if (!result.ok) return send(res, 409, { error: result.code, message: result.message });
+        return send(res, 200, { payment: result.value });
+      }
+
+      if (method === 'POST' && path === '/api/payments/webhook') {
+        const rawBody = await readRawBody(req);
+        let actor = 'webhook:myfatoorah';
+        let role = 'system';
+        if (isSignedWebhookRequest) {
+          const sigHeader = str(req.headers['x-myfatoorah-signature']);
+          if (!verifyMyFatoorahSignature(rawBody, sigHeader, deps.myfatoorahConfig?.webhookSecret)) {
+            audit.append({
+              actor,
+              role,
+              action: 'payment.webhook',
+              target: 'payments',
+              outcome: 'denied',
+              ip: ipOf(req),
+              detail: { reason: 'invalid_signature' },
+            });
+            return send(res, 401, { error: 'invalid_signature', message: 'توقيع بوابة الدفع غير صالح.' });
+          }
+        } else {
+          const user = authenticate(req, res);
+          if (!user) return;
+          if (!authorize(user, 'payments:manage', 'payment.webhook', 'payments', req, res)) return;
+          actor = user.username;
+          role = user.role;
+        }
+
+        let body: { invoiceId?: unknown; orderId?: unknown; paymentStatus?: unknown };
+        try {
+          body = rawBody ? JSON.parse(rawBody) : {};
+        } catch {
+          return send(res, 400, { error: 'invalid_json' });
+        }
+        const paymentStatus = str(body.paymentStatus).trim() as OrderPaymentStatus;
+        const result = store.applyPaymentWebhook({
+          invoiceId: str(body.invoiceId).trim() || undefined,
+          orderId: str(body.orderId).trim() || undefined,
+          paymentStatus,
+        });
+        audit.append({
+          actor,
+          role,
+          action: 'payment.webhook',
+          target: str(body.orderId).trim() || str(body.invoiceId).trim() || 'payments',
+          outcome: result.ok ? 'ok' : 'failed',
+          ip: ipOf(req),
+          detail: result.ok ? { paymentStatus: result.value.order.paymentStatus ?? '' } : { code: result.code },
+        });
+        if (!result.ok) return send(res, 400, { error: result.code, message: result.message });
+        return send(res, 200, result.value);
+      }
+
       if (method === 'POST' && path === '/api/orders') {
         const user = authenticate(req, res);
         if (!user) return;
@@ -246,6 +438,219 @@ export function createHandler(deps: AppDeps) {
           detail: { orderId, sku: result.value.sku, missingQty: result.value.missingQty, reason: result.value.reason },
         });
         return send(res, 201, { shortage: result.value });
+      }
+
+      // ---- order status, packing, warehouse reassignment ----
+      const statusMatch = path.match(/^\/api\/orders\/([^/]+)\/status$/);
+      if (method === 'POST' && statusMatch) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        const orderId = decodeURIComponent(statusMatch[1]);
+        if (!authorize(user, 'orders:status', 'order.status', orderId, req, res)) return;
+        const body = (await readBody(req)) as { status?: unknown };
+        if (typeof body.status !== 'string') {
+          return send(res, 400, { error: 'invalid_body', message: 'حالة الطلب مطلوبة.' });
+        }
+        const result = store.updateOrderStatus(orderId, body.status as OrderStatus);
+        audit.append({
+          actor: user.username, role: user.role, action: 'order.status', target: orderId,
+          outcome: result.ok ? 'ok' : 'failed', ip: ipOf(req),
+          detail: result.ok
+            ? { from: result.value.previousStatus, to: result.value.order.status }
+            : { code: result.code },
+        });
+        if (!result.ok) {
+          const httpStatus = result.code === 'invalid_status' ? 400 : 409;
+          return send(res, httpStatus, { error: result.code, message: result.message });
+        }
+        return send(res, 200, { order: result.value.order });
+      }
+
+      const packMatch = path.match(/^\/api\/orders\/([^/]+)\/pack$/);
+      if (method === 'POST' && packMatch) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        const orderId = decodeURIComponent(packMatch[1]);
+        if (!authorize(user, 'orders:pack', 'order.pack', orderId, req, res)) return;
+        const result = store.completePacking(orderId);
+        audit.append({
+          actor: user.username, role: user.role, action: 'order.pack', target: orderId,
+          outcome: result.ok ? 'ok' : 'failed', ip: ipOf(req),
+          detail: result.ok ? { status: result.value.status } : { code: result.code },
+        });
+        if (!result.ok) return send(res, 409, { error: result.code, message: result.message });
+        return send(res, 200, { order: result.value });
+      }
+
+      const whMatch = path.match(/^\/api\/orders\/([^/]+)\/warehouse$/);
+      if (method === 'POST' && whMatch) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        const orderId = decodeURIComponent(whMatch[1]);
+        if (!authorize(user, 'orders:warehouse', 'order.warehouse', orderId, req, res)) return;
+        const body = (await readBody(req)) as { warehouse?: unknown };
+        if (typeof body.warehouse !== 'string') {
+          return send(res, 400, { error: 'invalid_body', message: 'رمز المستودع مطلوب.' });
+        }
+        const result = store.reassignWarehouse(orderId, body.warehouse as WarehouseCode);
+        audit.append({
+          actor: user.username, role: user.role, action: 'order.warehouse', target: orderId,
+          outcome: result.ok ? 'ok' : 'failed', ip: ipOf(req),
+          detail: result.ok ? { warehouse: result.value.warehouse } : { code: result.code },
+        });
+        if (!result.ok) {
+          const httpStatus = result.code === 'invalid_warehouse' ? 400 : 409;
+          return send(res, httpStatus, { error: result.code, message: result.message });
+        }
+        return send(res, 200, { order: result.value.order });
+      }
+
+      if (method === 'POST' && path === '/api/catalog/bulk') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'catalog:edit', 'catalog.bulk', 'catalog', req, res)) return;
+        const body = (await readBody(req)) as {
+          skuIds?: unknown;
+          newPriceSar?: unknown;
+          addStock?: unknown;
+          warehouse?: unknown;
+        };
+        const skuIds = Array.isArray(body.skuIds)
+          ? Array.from(new Set(body.skuIds.filter((x): x is string => typeof x === 'string' && x.length > 0)))
+          : [];
+        const newPriceSar = body.newPriceSar === undefined ? undefined : Number(body.newPriceSar);
+        const addStock = body.addStock === undefined ? undefined : Number(body.addStock);
+        const warehouse = typeof body.warehouse === 'string' ? (body.warehouse as WarehouseCode) : undefined;
+        const result = store.bulkUpdateSkus({ skuIds, newPriceSar, addStock, warehouse });
+        audit.append({
+          actor: user.username, role: user.role, action: 'catalog.bulk', target: 'catalog',
+          outcome: result.ok ? 'ok' : 'failed', ip: ipOf(req),
+          detail: result.ok
+            ? {
+                count: result.value.updatedCount,
+                ...(newPriceSar !== undefined ? { newPriceSar } : {}),
+                ...(addStock !== undefined ? { addStock, warehouse: warehouse ?? '' } : {}),
+              }
+            : { code: result.code },
+        });
+        if (!result.ok) {
+          const httpStatus =
+            result.code === 'invalid_body' || result.code === 'invalid_price' || result.code === 'invalid_stock_patch'
+              ? 400
+              : 409;
+          return send(res, httpStatus, { error: result.code, message: result.message });
+        }
+        return send(res, 200, { updatedCount: result.value.updatedCount });
+      }
+
+      // ---- order actions (cancel, hold, unhold) ----
+      const actionMatch = path.match(/^\/api\/orders\/([^/]+)\/(cancel|hold|unhold)$/);
+      if (method === 'POST' && actionMatch) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        const orderId = decodeURIComponent(actionMatch[1]);
+        const verb = actionMatch[2];
+        const perm: Permission = verb === 'cancel' ? 'orders:cancel' : 'orders:hold';
+        if (!authorize(user, perm, 'order.' + verb, orderId, req, res)) return;
+        const body = (await readBody(req)) as { reason?: unknown; userProcess?: unknown; fromApp?: unknown };
+        const ctx = { userProcess: str(body.userProcess).trim(), fromApp: str(body.fromApp).trim() };
+        const result =
+          verb === 'cancel'
+            ? store.cancel(orderId, str(body.reason), user.username, ctx)
+            : store.hold(orderId, ctx, verb === 'unhold');
+        audit.append({
+          actor: user.username, role: user.role, action: 'order.' + verb, target: orderId,
+          outcome: result.ok ? 'ok' : 'failed', ip: ipOf(req),
+          detail: result.ok ? { userProcess: ctx.userProcess, fromApp: ctx.fromApp } : { code: result.code },
+        });
+        if (!result.ok) return send(res, 409, { error: result.code, message: result.message });
+        return send(res, 200, { order: result.value });
+      }
+
+      // ---- bulk jobs (shipping, labels) ----
+      if (method === 'POST' && (path === '/api/jobs/shipping' || path === '/api/jobs/labels')) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        const kind: JobKind = path.endsWith('/shipping') ? 'shipping' : 'labels';
+        const perm: Permission = kind === 'shipping' ? 'shipping:bulk' : 'labels:print';
+        if (!authorize(user, perm, 'job.submit.' + kind, kind, req, res)) return;
+        const body = (await readBody(req)) as {
+          orderIds?: unknown; carrier?: unknown; userProcess?: unknown; fromApp?: unknown; idempotencyKey?: unknown;
+        };
+        const orderIds = Array.isArray(body.orderIds)
+          ? Array.from(new Set(body.orderIds.filter((x): x is string => typeof x === 'string' && x.length > 0)))
+          : [];
+        const userProcess = str(body.userProcess).trim();
+        const idempotencyKey = str(body.idempotencyKey).trim();
+        const carrier = str(body.carrier).trim();
+        if (orderIds.length < 1 || orderIds.length > MAX_JOB_ORDERS) {
+          return send(res, 400, { error: 'invalid_body', message: 'عدد الطلبات يجب أن يكون بين 1 و' + MAX_JOB_ORDERS + '.' });
+        }
+        if (!userProcess || !idempotencyKey) {
+          return send(res, 400, { error: 'invalid_body', message: 'مطلوب User Process ومفتاح تكرار (idempotencyKey).' });
+        }
+        if (kind === 'shipping' && !(CARRIERS as readonly string[]).includes(carrier)) {
+          return send(res, 400, { error: 'invalid_carrier' });
+        }
+        const { job, created } = jobs.submit({
+          kind,
+          actor: user.username,
+          role: user.role,
+          userProcess,
+          fromApp: str(body.fromApp).trim() || undefined,
+          carrier: kind === 'shipping' ? carrier : undefined,
+          idempotencyKey,
+          orderIds,
+        });
+        if (created) {
+          audit.append({
+            actor: user.username, role: user.role, action: 'job.submit.' + kind, target: job.id,
+            outcome: 'ok', ip: ipOf(req), detail: { total: job.total, userProcess },
+          });
+        }
+        return send(res, created ? 202 : 200, { job, created });
+      }
+
+      const jobMatch = path.match(/^\/api\/jobs\/([^/]+)$/);
+      if (method === 'GET' && jobMatch) {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'orders:view', 'job.read', jobMatch[1], req, res)) return;
+        const job = jobs.get(decodeURIComponent(jobMatch[1]));
+        if (!job) return send(res, 404, { error: 'not_found' });
+        return send(res, 200, { job });
+      }
+
+      // ---- QA AI boundary benchmark ----
+      if (method === 'POST' && path === '/api/qa/ai-boundary-benchmark') {
+        const user = authenticate(req, res);
+        if (!user) return;
+        if (!authorize(user, 'users:manage', 'qa.ai_benchmark', 'sandbox', req, res)) return;
+        const body = (await readBody(req)) as { runLiveGemini?: unknown; model?: unknown };
+        const runLiveGemini = Boolean(body.runLiveGemini);
+        const model: AiProbeModel =
+          body.model === 'gemini-helium'
+            ? 'gemini-helium'
+            : body.model === 'gemini-4-hydrogen'
+              ? 'gemini-4-hydrogen'
+              : 'gemini-3.5-flash-lite';
+        const report = await runAiBoundaryBenchmark({ runLiveGemini, model });
+        audit.append({
+          actor: user.username,
+          role: user.role,
+          action: 'qa.ai_benchmark',
+          target: 'sandbox',
+          outcome: 'ok',
+          ip: ipOf(req),
+          detail: {
+            mode: report.mode,
+            model,
+            detPassed: report.deterministicSummary.passedCases,
+            aiStatus: report.liveGeminiSummary?.status ?? 'skipped',
+            verdictCode: report.decision.verdictCode,
+          },
+        });
+        return send(res, 200, { report });
       }
 
       // ---- audit ----

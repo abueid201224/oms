@@ -11,21 +11,19 @@ import {
   ShoppingBag,
   Store,
   Users,
+  ClipboardList,
   LogOut,
   ShieldCheck,
   Workflow,
   X,
 } from 'lucide-react';
 import {
-  createInitialErpOutbox,
-  createInitialOrders,
-  generate1000Skus,
   generate12MonthSimulation,
-  INITIAL_CUSTOMERS,
 } from './data/catalogSeeder';
 import { api, ROLE_LABELS, SessionUser } from './api/client';
 import { LoginPage } from './pages/LoginPage';
 import { AuditPage } from './pages/AuditPage';
+import { OrdersGridPage } from './pages/OrdersGridPage';
 import { can, Permission } from '../server/rbac';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { CatalogPage } from './pages/CatalogPage';
@@ -44,15 +42,16 @@ import {
   ErpOutboxEvent,
   ErpSystem,
   MonthlySalesPoint,
+  OrderPaymentStatus,
   OrderStatus,
   PaymentMethod,
+  PaymentTransaction,
+  ProductBundle,
   SimpleSku,
   StoreOrder,
   WarehouseCode,
   WorkspaceMode,
 } from './types/catalog';
-
-const STORAGE_KEY = 'madar_magento_oms_v2';
 
 const ADMIN_NAV: { id: AdminTabId; label: string; subtitle: string; icon: typeof LayoutDashboard }[] = [
   { id: 'dashboard', label: 'لوحة المعلومات', subtitle: 'المؤشرات والأكثر مبيعاً', icon: LayoutDashboard },
@@ -63,6 +62,7 @@ const ADMIN_NAV: { id: AdminTabId; label: string; subtitle: string; icon: typeof
   { id: 'reports', label: 'التقارير والتحليلات', subtitle: '12 شهراً · الجنس والعمر', icon: BarChart3 },
   { id: 'integrations', label: 'إدارة التكامل (ERP)', subtitle: 'Oracle / SAP / Odoo Outbox', icon: Workflow },
   { id: 'sandbox', label: 'بيئة الاختبار (QA Sandbox)', subtitle: 'المحاكاة واختبارات الضغط', icon: FlaskConical },
+  { id: 'grid', label: 'شاشة الطلبات (Orders Grid)', subtitle: 'الشحن والطباعة والإلغاء الجماعي', icon: ClipboardList },
   { id: 'audit', label: 'سجل التدقيق', subtitle: 'الأحداث والرفض وسلامة السلسلة', icon: ShieldCheck },
 ];
 
@@ -77,6 +77,7 @@ const TAB_PERMISSION: Record<AdminTabId, Permission> = {
   integrations: 'orders:view',
   sandbox: 'users:manage',
   audit: 'audit:read',
+  grid: 'orders:view',
 };
 
 function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void }) {
@@ -85,40 +86,24 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
   const [activeTab, setActiveTab] = useState<AdminTabId>(allowedTabs[0]?.id ?? 'dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // SKUs, orders and the ERP outbox are server state: loaded from /api/state, never cached locally.
+  // SKUs, orders, customers, bundles, payments and the ERP outbox are server state.
   const [skus, setSkus] = useState<SimpleSku[]>([]);
   const [orders, setOrders] = useState<StoreOrder[]>([]);
+  const [bundles, setBundles] = useState<ProductBundle[]>([]);
+  const [customers, setCustomers] = useState<CustomerProfile[]>([]);
+  const [payments, setPayments] = useState<PaymentTransaction[]>([]);
   const [stateError, setStateError] = useState<string | null>(null);
-
-  const [customers, setCustomers] = useState<CustomerProfile[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { customers?: CustomerProfile[] };
-        if (Array.isArray(parsed.customers) && parsed.customers.length > 0) return parsed.customers;
-      }
-    } catch {
-      // ignore
-    }
-    return INITIAL_CUSTOMERS;
-  });
 
   const [erpSystem, setErpSystem] = useState<ErpSystem>('Oracle Fusion');
   const [erpOffline, setErpOffline] = useState(false);
+  const [erpMode, setErpMode] = useState<'live_http' | 'local_simulation'>('local_simulation');
+  const [persistenceActive, setPersistenceActive] = useState(false);
 
   const [outbox, setOutbox] = useState<ErpOutboxEvent[]>([]);
 
   const [monthlySales, setMonthlySales] = useState<MonthlySalesPoint[]>(() =>
     generate12MonthSimulation(1)
   );
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ customers }));
-    } catch {
-      // ignore quota errors
-    }
-  }, [customers]);
 
   const refreshState = async () => {
     try {
@@ -134,6 +119,15 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
       setSkus(r.data.skus);
       setOrders(r.data.orders);
       setOutbox(r.data.outbox);
+      setBundles(r.data.bundles ?? []);
+      setCustomers(r.data.customers ?? []);
+      setPayments(r.data.payments ?? []);
+      if (r.data.erpSystem) setErpSystem(r.data.erpSystem);
+      if (typeof r.data.erpOffline === 'boolean') setErpOffline(r.data.erpOffline);
+      if (r.data.integrationStatus) {
+        setErpMode(r.data.integrationStatus.erpMode);
+        setPersistenceActive(Boolean(r.data.integrationStatus.persistenceActive));
+      }
       setStateError(null);
     } catch {
       setStateError('تعذر الوصول إلى الخادم. البيانات المعروضة قد لا تكون محدّثة.');
@@ -144,28 +138,36 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
     void refreshState();
   }, []);
 
-  const preferredWarehouse = (city: string): WarehouseCode => {
-    if (city.includes('جدة') || city.includes('مكة')) return 'JED';
-    if (city.includes('الدمام') || city.includes('الخبر')) return 'DMM';
-    return 'RUH';
-  };
-
-  const handleBulkUpdateSkus = (
+  const handleBulkUpdateSkus = async (
     skuIds: string[],
     patch: { newPriceSar?: number; addStock?: number; warehouse?: WarehouseCode }
-  ) => {
-    const idSet = new Set(skuIds);
-    setSkus((prev) =>
-      prev.map((item) => {
-        if (!idSet.has(item.sku)) return item;
-        const nextPrice = patch.newPriceSar !== undefined ? patch.newPriceSar : item.priceSar;
-        const nextStock = { ...item.stock };
-        if (patch.addStock !== undefined && patch.warehouse) {
-          nextStock[patch.warehouse] = Math.max(0, nextStock[patch.warehouse] + patch.addStock);
-        }
-        return { ...item, priceSar: nextPrice, stock: nextStock };
-      })
-    );
+  ): Promise<{ ok: boolean; message: string }> => {
+    const r = await api.bulkUpdateSkus({
+      skuIds,
+      newPriceSar: patch.newPriceSar,
+      addStock: patch.addStock,
+      warehouse: patch.warehouse,
+    });
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) {
+      const msg = 'لا تملك صلاحية التعديل الجماعي على الكتالوج.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    if (r.status !== 200) {
+      const msg = (r.data && r.data.message) || 'تعذر تنفيذ التعديل الجماعي.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    setStateError(null);
+    await refreshState();
+    return {
+      ok: true,
+      message: `تم حفظ التعديل الجماعي على ${r.data.updatedCount} صنف فرعي (SKU) في الخادم بنجاح.`,
+    };
   };
 
   const handlePlaceOrder = async (payload: {
@@ -175,7 +177,7 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
     paymentMethod: PaymentMethod;
     cart: CartItem[];
   }): Promise<{ ok: boolean; message: string; orderId?: string }> => {
-    // The server reserves stock atomically, writes the audit entry and queues the ERP events.
+    // The server expands bundles, verifies credit/stock atomically, writes the audit entry and queues ERP events.
     const r = await api.placeOrder(payload);
     if (r.status === 401) {
       onLogout();
@@ -185,44 +187,33 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
     if (r.status !== 201) return { ok: false, message: (r.data && r.data.message) || 'تعذر إتمام الطلب.' };
 
     const order: StoreOrder = r.data.order;
-    const nowStr = order.createdAt;
-    const totalSar = order.totalSar;
-    setCustomers((prev) => {
-      const existing = prev.find((c) => c.phone === order.phone || c.name === order.customerName);
-      if (existing) {
-        return prev.map((c) =>
-          c.id === existing.id
-            ? {
-                ...c,
-                ordersCount: c.ordersCount + 1,
-                totalSpentSar: c.totalSpentSar + totalSar,
-                segment: c.ordersCount + 1 >= 5 ? 'VIP' : 'متكررو الشراء',
-                lastOrderAt: nowStr,
-              }
-            : c
-        );
-      }
-      return [
-        {
-          id: order.customerId,
-          name: order.customerName,
-          phone: order.phone,
-          city: order.city,
-          segment: 'عملاء جدد',
-          totalSpentSar: totalSar,
-          ordersCount: 1,
-          lastOrderAt: nowStr,
-        },
-        ...prev,
-      ];
-    });
-
     await refreshState();
     return { ok: true, orderId: order.id, message: 'تم تأكيد الطلب ' + order.id + ' وخصم المخزون على الخادم.' };
   };
 
-  const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
+  const handleUpdateOrderStatus = async (
+    orderId: string,
+    status: OrderStatus
+  ): Promise<{ ok: boolean; message: string }> => {
+    const r = await api.updateOrderStatus(orderId, status);
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) {
+      const msg = 'لا تملك صلاحية تغيير حالة الطلب.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    if (r.status !== 200) {
+      const msg = (r.data && r.data.message) || 'تعذر تحديث حالة الطلب.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    setStateError(null);
+    const updated: StoreOrder = r.data.order;
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+    return { ok: true, message: `تم تحديث حالة الطلب ${orderId} إلى ${updated.status}.` };
   };
 
   const handleScanOrderBarcode = async (orderId: string, barcode: string): Promise<{ ok: boolean; message: string }> => {
@@ -238,29 +229,101 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
     return { ok: true, message: r.data.message };
   };
 
-  const handleCompleteOrderPacking = (orderId: string) => {
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: 'Shipped' } : o)));
+  const handleCompleteOrderPacking = async (orderId: string): Promise<{ ok: boolean; message: string }> => {
+    const r = await api.completePacking(orderId);
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) {
+      const msg = 'لا تملك صلاحية اعتماد التغليف والشحن.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    if (r.status !== 200) {
+      const msg = (r.data && r.data.message) || 'تعذر اعتماد التغليف.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    setStateError(null);
+    const updated: StoreOrder = r.data.order;
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+    return { ok: true, message: `تم اعتماد التغليف وإصدار البوليصة للطلب ${orderId}.` };
   };
 
-  const handleAssignSmartWarehouse = (orderId: string, warehouse: WarehouseCode) => {
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? { ...o, items: o.items.map((it) => ({ ...it, warehouse })) }
-          : o
-      )
-    );
+  const handleAssignSmartWarehouse = async (
+    orderId: string,
+    warehouse: WarehouseCode
+  ): Promise<{ ok: boolean; message: string }> => {
+    const r = await api.reassignWarehouse(orderId, warehouse);
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) {
+      const msg = 'لا تملك صلاحية إعادة توجيه المستودع.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    if (r.status !== 200) {
+      const msg = (r.data && r.data.message) || 'تعذر إعادة توجيه المستودع.';
+      setStateError(msg);
+      return { ok: false, message: msg };
+    }
+    setStateError(null);
+    await refreshState();
+    return { ok: true, message: `تم توجيه الطلب ${orderId} إلى مستودع ${warehouse}.` };
   };
 
-  const handleRetryQueue = () => {
-    const { updated } = retryErpQueue(outbox, erpOffline);
-    setOutbox(updated);
+  const handleUpdateErpConfig = async (patch: { erpSystem?: ErpSystem; erpOffline?: boolean }) => {
+    const r = await api.setErpConfig(patch);
+    if (r.status === 401) return onLogout();
+    if (r.status === 403) return setStateError('لا تملك صلاحية تعديل إعدادات التكامل.');
+    if (r.status !== 200) return setStateError((r.data && r.data.message) || 'تعذر تحديث إعدادات ERP.');
+    await refreshState();
   };
 
-  // Resets only client-side demo state; server orders are reloaded, not regenerated.
+  // ERP retry is server-side: the server dispatches HTTP/outbox and writes the audit entry.
+  const handleRetryQueue = async () => {
+    const r = await api.retryErp();
+    if (r.status === 401) return onLogout();
+    if (r.status === 403) return setStateError('لا تملك صلاحية إعادة محاولة ERP.');
+    if (r.status !== 200) return setStateError('تعذرت إعادة المحاولة.');
+    await refreshState();
+  };
+
+  const handleInitiatePayment = async (orderId: string): Promise<{ ok: boolean; message: string }> => {
+    const r = await api.initiatePayment(orderId, `pay_${orderId}`);
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) return { ok: false, message: 'لا تملك صلاحية تهيئة الدفع.' };
+    if (r.status !== 200) return { ok: false, message: (r.data && r.data.message) || 'تعذر تهيئة الدفع.' };
+    await refreshState();
+    return {
+      ok: true,
+      message: `تمت تهيئة فاتورة الدفع ${r.data.payment.invoiceId} (${r.data.payment.mode === 'live_http' ? 'بوابة حية' : 'بيئة اختبار'}).`,
+    };
+  };
+
+  const handleUpdatePaymentStatus = async (
+    orderId: string,
+    paymentStatus: OrderPaymentStatus
+  ): Promise<{ ok: boolean; message: string }> => {
+    const r = await api.webhookPayment({ orderId, paymentStatus });
+    if (r.status === 401) {
+      onLogout();
+      return { ok: false, message: 'انتهت الجلسة. سجّل الدخول مجدداً.' };
+    }
+    if (r.status === 403) return { ok: false, message: 'لا تملك صلاحية تحديث حالة الدفع.' };
+    if (r.status !== 200) return { ok: false, message: (r.data && r.data.message) || 'تعذر تحديث حالة الدفع.' };
+    await refreshState();
+    return { ok: true, message: `تم تحديث حالة الدفع للطلب ${orderId} إلى ${paymentStatus}.` };
+  };
+
+  // Resets only client-side simulation series; server state is reloaded cleanly.
   const handleResetSandbox = () => {
-    setCustomers(INITIAL_CUSTOMERS);
-    setErpOffline(false);
     setMonthlySales(generate12MonthSimulation(1));
     void refreshState();
   };
@@ -443,7 +506,7 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
             <p className="mb-4 text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">{stateError}</p>
           )}
           {mode === 'storefront' ? (
-            <VirtualStorefrontPage skus={skus} onPlaceOrder={handlePlaceOrder} />
+            <VirtualStorefrontPage skus={skus} bundles={bundles} onPlaceOrder={handlePlaceOrder} />
           ) : (
             <>
               {activeTab === 'dashboard' && (
@@ -458,7 +521,13 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
                 <CatalogPage skus={skus} onBulkUpdateSkus={handleBulkUpdateSkus} />
               )}
               {activeTab === 'sales' && (
-                <SalesOrdersPage orders={orders} onUpdateOrderStatus={handleUpdateOrderStatus} />
+                <SalesOrdersPage
+                  orders={orders}
+                  payments={payments}
+                  onUpdateOrderStatus={handleUpdateOrderStatus}
+                  onInitiatePayment={handleInitiatePayment}
+                  onUpdatePaymentStatus={handleUpdatePaymentStatus}
+                />
               )}
               {activeTab === 'customers' && (
                 <CustomersPage customers={customers} orders={orders} />
@@ -477,11 +546,13 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
               {activeTab === 'integrations' && (
                 <ErpIntegrationsPage
                   erpSystem={erpSystem}
-                  onChangeErpSystem={setErpSystem}
+                  onChangeErpSystem={(sys) => void handleUpdateErpConfig({ erpSystem: sys })}
                   erpOffline={erpOffline}
-                  onToggleErpOffline={() => setErpOffline((prev) => !prev)}
+                  onToggleErpOffline={() => void handleUpdateErpConfig({ erpOffline: !erpOffline })}
                   outbox={outbox}
                   onRetryQueue={handleRetryQueue}
+                  erpMode={erpMode}
+                  persistenceActive={persistenceActive}
                 />
               )}
               {activeTab === 'sandbox' && (
@@ -491,7 +562,21 @@ function Workspace({ user, onLogout }: { user: SessionUser; onLogout: () => void
                   onRunErpRecoveryTest={handleRunErpRecoveryTest}
                   onRunDuplicateBarcodeTest={handleRunDuplicateBarcodeTest}
                   onResetSandbox={handleResetSandbox}
+                  onRunAiBoundaryBenchmark={async (opts) => {
+                    const r = await api.runAiBoundaryBenchmark(opts);
+                    if (r.status === 401) {
+                      onLogout();
+                      return { ok: false, message: 'انتهت الجلسة.' };
+                    }
+                    if (r.status !== 200) {
+                      return { ok: false, message: (r.data && r.data.message) || 'تعذر تشغيل اختبار حدود الذكاء الاصطناعي.' };
+                    }
+                    return { ok: true, report: r.data.report };
+                  }}
                 />
+              )}
+              {activeTab === 'grid' && (
+                <OrdersGridPage role={user.role} onChanged={refreshState} onUnauthorized={onLogout} />
               )}
               {activeTab === 'audit' && <AuditPage />}
             </>

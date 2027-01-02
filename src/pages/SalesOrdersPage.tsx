@@ -1,11 +1,15 @@
 import { useState } from 'react';
-import { Download, FileText, Search, Truck } from 'lucide-react';
-import { OrderStatus, StoreOrder } from '../types/catalog';
+import { CreditCard, Download, FileDown, FileText, Search, Truck } from 'lucide-react';
+import { OrderPaymentStatus, OrderStatus, PaymentTransaction, StoreOrder } from '../types/catalog';
 import { downloadCsvFile, downloadJsonFile } from '../utils/exportCsvJson';
+import { downloadPdfReport } from '../utils/exportPdf';
 
 interface SalesOrdersPageProps {
   orders: StoreOrder[];
-  onUpdateOrderStatus: (orderId: string, status: OrderStatus) => void;
+  payments?: PaymentTransaction[];
+  onUpdateOrderStatus: (orderId: string, status: OrderStatus) => Promise<{ ok: boolean; message: string }>;
+  onInitiatePayment?: (orderId: string) => Promise<{ ok: boolean; message: string }>;
+  onUpdatePaymentStatus?: (orderId: string, status: OrderPaymentStatus) => Promise<{ ok: boolean; message: string }>;
 }
 
 const STATUS_OPTIONS: ('all' | OrderStatus)[] = [
@@ -17,10 +21,18 @@ const STATUS_OPTIONS: ('all' | OrderStatus)[] = [
   'Returned',
 ];
 
-export function SalesOrdersPage({ orders, onUpdateOrderStatus }: SalesOrdersPageProps) {
+export function SalesOrdersPage({
+  orders,
+  payments = [],
+  onUpdateOrderStatus,
+  onInitiatePayment,
+  onUpdatePaymentStatus,
+}: SalesOrdersPageProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
   const [search, setSearch] = useState('');
   const [selectedOrderId, setSelectedOrderId] = useState<string>(orders[0]?.id ?? '');
+  const [statusFeedback, setStatusFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [paymentFeedback, setPaymentFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
   const filtered = orders.filter((o) => {
     if (statusFilter !== 'all' && o.status !== statusFilter) return false;
@@ -92,6 +104,32 @@ export function SalesOrdersPage({ orders, onUpdateOrderStatus }: SalesOrdersPage
             >
               <Download className="w-3.5 h-3.5" />
               <span>JSON</span>
+            </button>
+            <button
+              type="button"
+              data-testid="sales-export-pdf"
+              onClick={() =>
+                downloadPdfReport('magento-oms-orders.pdf', {
+                  title: 'تقرير المبيعات والطلبات — مِدار OMS',
+                  subtitle: `عدد الطلبات المصدّرة: ${filtered.length}`,
+                  summaryLines: [
+                    `الإجمالي المالي للنتائج: ${filtered.reduce((s, o) => s + o.totalSar, 0).toLocaleString()} ر.س`,
+                  ],
+                  headers: ['رقم الطلب', 'العميل', 'المدينة', 'الحالة', 'الدفع', 'الإجمالي'],
+                  rows: filtered.map((o) => [
+                    o.id,
+                    o.customerName,
+                    o.city,
+                    o.status,
+                    `${o.paymentMethod}${o.paymentStatus ? ' (' + o.paymentStatus + ')' : ''}`,
+                    `${o.totalSar} ر.س`,
+                  ]),
+                })
+              }
+              className="px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 flex items-center gap-1.5 cursor-pointer"
+            >
+              <FileDown className="w-3.5 h-3.5" />
+              <span>PDF</span>
             </button>
           </div>
         </div>
@@ -176,19 +214,29 @@ export function SalesOrdersPage({ orders, onUpdateOrderStatus }: SalesOrdersPage
               </div>
 
               <div className="space-y-2 text-xs">
-                <p className="font-semibold text-slate-800">بنود الطلب (Simple SKUs):</p>
-                {activeOrder.items.map((it) => (
+                <p className="font-semibold text-slate-800">بنود الطلب (Simple SKUs والمصادر المخصّصة):</p>
+                {activeOrder.items.map((it, lineIdx) => (
                   <div
-                    key={it.sku}
-                    className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between"
+                    key={`${it.sku}-${lineIdx}`}
+                    className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2"
                   >
                     <div>
-                      <div className="font-medium text-slate-900">{it.modelName}</div>
+                      <div className="font-medium text-slate-900">
+                        {it.modelName}
+                        {it.bundleId ? (
+                          <span className="mr-1.5 px-1.5 py-0.5 text-[10px] rounded bg-teal-50 text-teal-800 border border-teal-200">
+                            {it.bundleId}
+                          </span>
+                        ) : null}
+                      </div>
                       <div className="font-mono text-[11px] text-slate-500">
-                        {it.sku} · {it.colorName} · {it.size} · مستودع {it.warehouse}
+                        {it.sku} · {it.colorName} · {it.size} ·{' '}
+                        {it.allocations && it.allocations.length > 0
+                          ? it.allocations.map((a) => `${a.warehouse}:${a.qty}`).join(' + ')
+                          : `مستودع ${it.warehouse}`}
                       </div>
                     </div>
-                    <div className="font-mono tabular-nums font-semibold text-slate-900">
+                    <div className="font-mono tabular-nums font-semibold text-slate-900 shrink-0">
                       {it.qty} × {it.unitPriceSar} ر.س
                     </div>
                   </div>
@@ -204,7 +252,60 @@ export function SalesOrdersPage({ orders, onUpdateOrderStatus }: SalesOrdersPage
                   <Truck className="w-3.5 h-3.5 text-teal-700" />
                   <span>بوليصة: <strong className="font-mono">{activeOrder.awbNumber}</strong></span>
                 </div>
+                <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200">
+                  <span className="flex items-center gap-1.5">
+                    <CreditCard className="w-3.5 h-3.5 text-teal-700" />
+                    <span>
+                      الدفع: <strong>{activeOrder.paymentMethod}</strong> ·{' '}
+                      <span className="font-mono">{activeOrder.paymentStatus ?? 'Pending'}</span>
+                      {activeOrder.paymentRef ? ` (${activeOrder.paymentRef})` : ''}
+                    </span>
+                  </span>
+                  {activeOrder.status !== 'Cancelled' && activeOrder.paymentStatus !== 'Paid' && (
+                    <div className="flex items-center gap-1.5">
+                      {onInitiatePayment && (
+                        <button
+                          type="button"
+                          onClick={() => void onInitiatePayment(activeOrder.id).then(setPaymentFeedback)}
+                          className="px-2 py-1 rounded bg-white border border-slate-300 text-[11px] font-semibold hover:bg-slate-100 cursor-pointer"
+                        >
+                          تهيئة MyFatoorah
+                        </button>
+                      )}
+                      {onUpdatePaymentStatus && (
+                        <button
+                          type="button"
+                          onClick={() => void onUpdatePaymentStatus(activeOrder.id, 'Paid').then(setPaymentFeedback)}
+                          className="px-2 py-1 rounded bg-teal-700 text-white text-[11px] font-semibold hover:bg-teal-800 cursor-pointer"
+                        >
+                          تأكيد التحصيل
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
+
+              {paymentFeedback && (
+                <p
+                  className={`text-xs rounded-lg px-2.5 py-1.5 border ${
+                    paymentFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-rose-50 border-rose-200 text-rose-800'
+                  }`}
+                >
+                  {paymentFeedback.message}
+                </p>
+              )}
+              {(() => {
+                const orderTx = payments.find((p) => p.orderId === activeOrder.id);
+                if (!orderTx) return null;
+                return (
+                  <p className="text-[11px] font-mono text-slate-500">
+                    سجل البوابة: {orderTx.gateway} ({orderTx.mode}) · {orderTx.invoiceId} · {orderTx.status}
+                  </p>
+                );
+              })()}
 
               <div className="space-y-2 pt-1">
                 <label className="block text-xs font-semibold text-slate-800">تحديث حالة الطلب:</label>
@@ -213,7 +314,7 @@ export function SalesOrdersPage({ orders, onUpdateOrderStatus }: SalesOrdersPage
                     <button
                       key={st}
                       type="button"
-                      onClick={() => onUpdateOrderStatus(activeOrder.id, st)}
+                      onClick={() => void onUpdateOrderStatus(activeOrder.id, st).then(setStatusFeedback)}
                       className={`px-2.5 py-1.5 text-xs font-mono rounded border cursor-pointer ${
                         activeOrder.status === st
                           ? 'bg-teal-700 text-white border-teal-700'
@@ -224,6 +325,17 @@ export function SalesOrdersPage({ orders, onUpdateOrderStatus }: SalesOrdersPage
                     </button>
                   ))}
                 </div>
+                {statusFeedback && (
+                  <p
+                    className={`text-xs rounded-lg px-2.5 py-1.5 border ${
+                      statusFeedback.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                    }`}
+                  >
+                    {statusFeedback.message}
+                  </p>
+                )}
               </div>
             </>
           ) : null}

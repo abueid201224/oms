@@ -8,6 +8,8 @@ interface ErpIntegrationsPageProps {
   onToggleErpOffline: () => void;
   outbox: ErpOutboxEvent[];
   onRetryQueue: () => void;
+  erpMode?: 'live_http' | 'local_simulation';
+  persistenceActive?: boolean;
 }
 
 export function ErpIntegrationsPage({
@@ -17,6 +19,8 @@ export function ErpIntegrationsPage({
   onToggleErpOffline,
   outbox,
   onRetryQueue,
+  erpMode = 'local_simulation',
+  persistenceActive = false,
 }: ErpIntegrationsPageProps) {
   const syncedCount = outbox.filter((e) => e.status === 'Synced').length;
   const failedOrPendingCount = outbox.filter((e) => e.status !== 'Synced').length;
@@ -31,7 +35,9 @@ export function ErpIntegrationsPage({
               إدارة التكامل والطبقة الوسيطة (ERP Outbox Middleware)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              مراقبة المزامنة اللحظية لأوامر الصرف المخزني مع {erpSystem} باستخدام Idempotency Keys وطابور DLQ
+              مراقبة المزامنة لأوامر الصرف المخزني مع {erpSystem} باستخدام Idempotency Keys · وضع التشغيل:{' '}
+              {erpMode === 'live_http' ? 'ربط HTTP حي' : 'محاكاة محلية'} · التخزين الدائم:{' '}
+              {persistenceActive ? 'مفعّل' : 'الذاكرة'}
             </p>
           </div>
 
@@ -72,9 +78,13 @@ export function ErpIntegrationsPage({
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
-            <span className="text-slate-500">حالة خادم الـ ERP المحاكى</span>
+            <span className="text-slate-500">حالة اتصال الـ ERP</span>
             <div className={`font-bold mt-1 ${erpOffline ? 'text-rose-700' : 'text-emerald-800'}`}>
-              {erpOffline ? 'منقطع (Offline — يتم الحفظ في Outbox)' : 'متصل (Online — مزامنة فورية)'}
+              {erpOffline
+                ? 'منقطع (يتم الحفظ في Outbox)'
+                : erpMode === 'live_http'
+                ? 'متصل (HTTP Live Dispatch)'
+                : 'متصل (محاكاة محلية جاهزة للربط)'}
             </div>
           </div>
           <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">

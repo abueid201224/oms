@@ -2,10 +2,16 @@ import { CartItem, SimpleSku, WarehouseCode } from '../../types/catalog';
 
 export const WAREHOUSES: WarehouseCode[] = ['RUH', 'JED', 'DMM'];
 
+export interface WarehouseAllocation {
+  warehouse: WarehouseCode;
+  qty: number;
+}
+
 export interface ReservedLine {
   sku: string;
   qty: number;
   warehouse: WarehouseCode;
+  allocations: WarehouseAllocation[];
 }
 
 export type ReserveResult =
@@ -16,6 +22,7 @@ export type ReserveResult =
  * Reserves stock for a cart without mutating the input.
  * - Quantities are aggregated per SKU first, so two cart lines for the same SKU cannot together exceed stock.
  * - Stock is taken from the preferred warehouse first, then from the others.
+ * - Exact per-warehouse allocations are preserved so multi-warehouse splits restock to the exact source warehouse.
  */
 export function reserveStock(
   skus: SimpleSku[],
@@ -49,17 +56,17 @@ export function reserveStock(
   for (const [sku, qty] of requested) {
     const target = nextSkus.find((s) => s.sku === sku)!;
     let remaining = qty;
-    let assigned: WarehouseCode | null = null;
+    const allocations: WarehouseAllocation[] = [];
     for (const wh of order) {
       if (remaining <= 0) break;
       if (target.stock[wh] > 0) {
         const take = Math.min(target.stock[wh], remaining);
         target.stock[wh] -= take;
         remaining -= take;
-        assigned = assigned ?? wh;
+        allocations.push({ warehouse: wh, qty: take });
       }
     }
-    lines.push({ sku, qty, warehouse: assigned ?? order[0] });
+    lines.push({ sku, qty, warehouse: allocations[0]?.warehouse ?? order[0], allocations });
   }
 
   return { ok: true, skus: nextSkus, lines };

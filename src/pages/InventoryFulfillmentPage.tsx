@@ -13,8 +13,8 @@ import { StoreOrder, WarehouseCode } from '../types/catalog';
 interface InventoryFulfillmentPageProps {
   orders: StoreOrder[];
   onScanOrderBarcode: (orderId: string, barcode: string) => Promise<{ ok: boolean; message: string }>;
-  onCompleteOrderPacking: (orderId: string) => void;
-  onAssignSmartWarehouse: (orderId: string, warehouse: WarehouseCode) => void;
+  onCompleteOrderPacking: (orderId: string) => Promise<{ ok: boolean; message: string }>;
+  onAssignSmartWarehouse: (orderId: string, warehouse: WarehouseCode) => Promise<{ ok: boolean; message: string }>;
 }
 
 export function InventoryFulfillmentPage({
@@ -28,6 +28,7 @@ export function InventoryFulfillmentPage({
   const [selectedOrderId, setSelectedOrderId] = useState<string>(activeQueue[0]?.id ?? orders[0]?.id ?? '');
   const [barcodeInput, setBarcodeInput] = useState('');
   const [scanResult, setScanResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [routingResult, setRoutingResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const activeOrder = orders.find((o) => o.id === selectedOrderId) ?? activeQueue[0] ?? orders[0];
 
@@ -171,7 +172,7 @@ export function InventoryFulfillmentPage({
                     activeOrder.status !== 'Completed' && (
                       <button
                         type="button"
-                        onClick={() => onCompleteOrderPacking(activeOrder.id)}
+                        onClick={() => void onCompleteOrderPacking(activeOrder.id).then(setScanResult)}
                         className="px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 flex items-center gap-1.5 cursor-pointer"
                       >
                         <PackageCheck className="w-4 h-4" />
@@ -311,6 +312,22 @@ export function InventoryFulfillmentPage({
             <Route className="w-4 h-4 text-teal-700" />
             توجيه الطلبات الذكي لأقرب مستودع متاح (الرياض RUH · جدة JED · الدمام DMM)
           </h3>
+          {routingResult && (
+            <div
+              className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
+                routingResult.ok
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-rose-50 border-rose-200 text-rose-900'
+              }`}
+            >
+              {routingResult.ok ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{routingResult.message}</span>
+            </div>
+          )}
           <div className="overflow-x-auto border border-slate-200 rounded-lg">
             <table className="w-full text-right border-collapse text-xs">
               <thead>
@@ -338,7 +355,7 @@ export function InventoryFulfillmentPage({
                             <button
                               key={wh}
                               type="button"
-                              onClick={() => onAssignSmartWarehouse(ord.id, wh)}
+                              onClick={() => void onAssignSmartWarehouse(ord.id, wh).then(setRoutingResult)}
                               className={`px-2 py-1 font-mono rounded border cursor-pointer ${
                                 currentWh === wh
                                   ? 'bg-slate-900 text-white border-slate-900'

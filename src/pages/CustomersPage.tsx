@@ -55,6 +55,7 @@ export function CustomersPage({ customers, orders }: CustomersPageProps) {
                 <th className="py-3 px-4">الشريحة</th>
                 <th className="py-3 px-4">المدينة</th>
                 <th className="py-3 px-4">الطلبات</th>
+                <th className="py-3 px-4">الائتمان المستهلك / الحد</th>
                 <th className="py-3 px-4">إجمالي الإنفاق</th>
               </tr>
             </thead>
@@ -74,6 +75,9 @@ export function CustomersPage({ customers, orders }: CustomersPageProps) {
                   <td className="py-3 px-4 font-semibold text-teal-800">{cust.segment}</td>
                   <td className="py-3 px-4 text-slate-700">{cust.city}</td>
                   <td className="py-3 px-4 font-mono tabular-nums text-slate-900">{cust.ordersCount}</td>
+                  <td className="py-3 px-4 font-mono tabular-nums text-slate-800">
+                    {cust.creditSpentSar.toLocaleString()} / {cust.creditLimitSar.toLocaleString()} ر.س
+                  </td>
                   <td className="py-3 px-4 font-mono tabular-nums font-bold text-slate-900">
                     {cust.totalSpentSar.toLocaleString()} ر.س
                   </td>
@@ -86,11 +90,15 @@ export function CustomersPage({ customers, orders }: CustomersPageProps) {
         <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
           {activeCustomer ? (
             <>
-              <div className="border-b border-slate-200 pb-3">
+              <div className="border-b border-slate-200 pb-3 space-y-1">
                 <p className="text-xs font-mono text-slate-500">{activeCustomer.id}</p>
                 <h3 className="text-base font-bold text-slate-900">{activeCustomer.name}</h3>
-                <p className="text-xs text-slate-600 mt-0.5">
+                <p className="text-xs text-slate-600">
                   {activeCustomer.segment} · {activeCustomer.city} · آخر طلب: {activeCustomer.lastOrderAt}
+                </p>
+                <p className="text-xs font-mono tabular-nums text-teal-900">
+                  الرصيد الآجل المستهلك: {activeCustomer.creditSpentSar.toLocaleString()} ر.س من أصل{' '}
+                  {activeCustomer.creditLimitSar.toLocaleString()} ر.س
                 </p>
               </div>
 
